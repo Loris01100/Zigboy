@@ -12,17 +12,31 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const exe = b.addExecutable(.{
-        .name = "Zigboy",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "gb", .module = gb },
-            },
-        }),
+    // Frontend SDL3 (src/frontend) : le seul à importer le paquet `sdl`,
+    // compilé depuis les sources C par le paquet castholm/SDL. Les en-têtes
+    // sont traduits en Zig par translate-c (module `c`).
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/frontend/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gb", .module = gb },
+        },
     });
+    const sdl_dep = b.dependency("sdl", .{ .target = target, .optimize = optimize });
+    const sdl_lib = sdl_dep.artifact("SDL3");
+    exe_mod.linkLibrary(sdl_lib);
+    const sdl_c = b.addTranslateC(.{
+        .root_source_file = b.addWriteFiles().add("sdl.h",
+            \\#define SDL_DISABLE_OLD_NAMES
+            \\#include <SDL3/SDL.h>
+        ),
+        .target = target,
+        .optimize = optimize,
+    });
+    sdl_c.addIncludePath(sdl_lib.getEmittedIncludeTree());
+    exe_mod.addImport("c", sdl_c.createModule());
+    const exe = b.addExecutable(.{ .name = "Zigboy", .root_module = exe_mod });
     b.installArtifact(exe);
 
     // zig build run -- <rom>
@@ -32,12 +46,20 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     run_step.dependOn(&run_cmd.step);
 
-    // zig build test : tests du cœur et de l'exécutable.
+    // zig build test : tests du cœur et de la partie du frontend qui ne
+    // touche pas à SDL (palette.zig). Le paquet SDL est téléchargé (la
+    // configuration le déclare) mais rien ici ne le compile : la CI n'a
+    // besoin ni de X11 ni de Wayland.
     const test_step = b.step("test", "Lance les tests");
     const gb_tests = b.addTest(.{ .root_module = gb });
     test_step.dependOn(&b.addRunArtifact(gb_tests).step);
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module });
-    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    const frontend_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/frontend/palette.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gb", .module = gb }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(frontend_tests).step);
 
     // Harnais Blargg (tests/blargg.zig) et dmg-acid2 (tests/acid2.zig),
     // dans `zig build test` tous les deux. ReleaseSafe : des dizaines de

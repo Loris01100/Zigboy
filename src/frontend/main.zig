@@ -1,0 +1,139 @@
+//! Frontend SDL3 : une fenêtre qui affiche l'écran du Game Boy.
+//!
+//! Boucle : on exécute des instructions jusqu'à la fin d'une image
+//! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
+//! une texture affichée à l'échelle ×4, puis on attend environ 16 ms.
+//! Cadence approximative : la synchronisation précise (59,73 Hz) viendra
+//! en phase 5.
+//!
+//! Seul cet exécutable dépend de SDL (`c`, les en-têtes traduits par
+//! translate-c) ; le cœur `gb` reste sans dépendance.
+
+const std = @import("std");
+const gb = @import("gb");
+const c = @import("c");
+const palette = @import("palette.zig");
+
+const scale = 4;
+/// Une image dure 70 224 dots, soit 17 556 M-cycles (~16,74 ms).
+const m_cycles_per_frame = gb.ppu.dots_per_frame / 4;
+const frame_delay_ms = 16;
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    if (args.len < 2) {
+        std.debug.print("usage : {s} <rom.gb>\n", .{args[0]});
+        return;
+    }
+
+    const path = args[1];
+    const rom = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(max_rom_size + 1)) catch |err| {
+        std.debug.print("impossible de lire {s} : {s}\n", .{ path, @errorName(err) });
+        std.process.exit(1);
+    };
+
+    // L'en-tête se lit quel que soit le contrôleur : on l'affiche même
+    // pour une cartouche que l'émulateur ne gère pas encore.
+    const header = gb.cartridge.Header.parse(rom) catch |err| {
+        std.debug.print("{s} : en-tête invalide ({s})\n", .{ path, @errorName(err) });
+        std.process.exit(1);
+    };
+    std.debug.print("Titre : {s}\n", .{header.title});
+    std.debug.print("Type  : {s} (0x{X:0>2})\n", .{ header.typeName(), header.cartridge_type });
+
+    const cart = gb.Cartridge.init(rom) catch |err| {
+        std.debug.print("cartouche non prise en charge ({s})\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    // Plusieurs dizaines de Kio : sur le tas plutôt que sur la pile.
+    const gameboy = try arena.create(gb.GameBoy);
+    gameboy.* = gb.GameBoy.init(cart);
+
+    try run(gameboy, header.title);
+}
+
+fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
+    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlError("SDL_Init");
+    defer c.SDL_Quit();
+
+    var title_buf: [64]u8 = undefined;
+    const window_title = std.fmt.bufPrintSentinel(&title_buf, "Zigboy - {s}", .{title}, 0) catch "Zigboy";
+
+    var window: ?*c.SDL_Window = null;
+    var renderer: ?*c.SDL_Renderer = null;
+    if (!c.SDL_CreateWindowAndRenderer(
+        window_title,
+        palette.width * scale,
+        palette.height * scale,
+        c.SDL_WINDOW_RESIZABLE,
+        &window,
+        &renderer,
+    )) return sdlError("SDL_CreateWindowAndRenderer");
+    defer c.SDL_DestroyWindow(window);
+    defer c.SDL_DestroyRenderer(renderer);
+
+    // Si la fenêtre est redimensionnée, l'image garde un facteur
+    // d'échelle entier, centrée avec des bandes noires.
+    if (!c.SDL_SetRenderLogicalPresentation(renderer, palette.width, palette.height, c.SDL_LOGICAL_PRESENTATION_INTEGER_SCALE))
+        return sdlError("SDL_SetRenderLogicalPresentation");
+
+    const texture = c.SDL_CreateTexture(
+        renderer,
+        c.SDL_PIXELFORMAT_RGBA32,
+        c.SDL_TEXTUREACCESS_STREAMING,
+        palette.width,
+        palette.height,
+    ) orelse return sdlError("SDL_CreateTexture");
+    defer c.SDL_DestroyTexture(texture);
+    // Agrandissement sans lissage : des pixels nets.
+    if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST)) return sdlError("SDL_SetTextureScaleMode");
+
+    var pixels: palette.Pixels = undefined;
+    while (true) {
+        var event: c.SDL_Event = undefined;
+        while (c.SDL_PollEvent(&event)) {
+            switch (event.type) {
+                c.SDL_EVENT_QUIT => return,
+                c.SDL_EVENT_KEY_DOWN => if (event.key.key == c.SDLK_ESCAPE) return,
+                else => {},
+            }
+        }
+
+        try runFrame(gameboy);
+        palette.toRgba(&gameboy.bus.ppu.framebuffer, &pixels);
+
+        if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
+            return sdlError("SDL_UpdateTexture");
+        _ = c.SDL_RenderClear(renderer);
+        _ = c.SDL_RenderTexture(renderer, texture, null, null);
+        _ = c.SDL_RenderPresent(renderer);
+
+        c.SDL_Delay(frame_delay_ms);
+    }
+}
+
+/// Exécute jusqu'à la fin de l'image en cours. Si l'écran est éteint
+/// (LCDC bit 7), `frame_ready` ne passe jamais à `true` : on s'arrête
+/// alors après la durée d'une image, pour que la fenêtre reste réactive.
+fn runFrame(gameboy: *gb.GameBoy) !void {
+    const ppu = &gameboy.bus.ppu;
+    ppu.frame_ready = false;
+    var cycles: u32 = 0;
+    while (!ppu.frame_ready and cycles < m_cycles_per_frame) {
+        cycles += gameboy.step() catch |err| {
+            const cpu = &gameboy.cpu;
+            std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, gameboy.bus.read(cpu.pc), @errorName(err) });
+            return err;
+        };
+    }
+}
+
+fn sdlError(what: []const u8) error{Sdl} {
+    std.debug.print("{s} : {s}\n", .{ what, c.SDL_GetError() });
+    return error.Sdl;
+}
+
+/// Plus grosse cartouche Game Boy Color (MBC5) : 8 Mio.
+const max_rom_size = 8 * 1024 * 1024;
