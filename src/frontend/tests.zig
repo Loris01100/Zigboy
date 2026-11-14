@@ -1,0 +1,6 @@
+//! Racine des tests du frontend : seulement les fichiers sans SDL.
+
+test {
+    _ = @import("palette.zig");
+    _ = @import("keymap.zig");
+}

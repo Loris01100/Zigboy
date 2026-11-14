@@ -13,6 +13,19 @@ const std = @import("std");
 const gb = @import("gb");
 const c = @import("c");
 const palette = @import("palette.zig");
+const keymap = @import("keymap.zig");
+
+// keymap.zig recopie les codes SDL pour rester testable sans SDL :
+// on vérifie ici qu'ils n'ont pas dérivé.
+comptime {
+    const k = keymap.keys;
+    for ([_][2]keymap.Keycode{
+        .{ k.right, c.SDLK_RIGHT },      .{ k.left, c.SDLK_LEFT },
+        .{ k.up, c.SDLK_UP },            .{ k.down, c.SDLK_DOWN },
+        .{ k.x, c.SDLK_X },              .{ k.z, c.SDLK_Z },
+        .{ k.@"return", c.SDLK_RETURN }, .{ k.backspace, c.SDLK_BACKSPACE },
+    }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
+}
 
 const scale = 4;
 /// Une image dure 70 224 dots, soit 17 556 M-cycles (~16,74 ms).
@@ -96,7 +109,14 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
         while (c.SDL_PollEvent(&event)) {
             switch (event.type) {
                 c.SDL_EVENT_QUIT => return,
-                c.SDL_EVENT_KEY_DOWN => if (event.key.key == c.SDLK_ESCAPE) return,
+                c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
+                    const down = event.type == c.SDL_EVENT_KEY_DOWN;
+                    if (down and event.key.key == c.SDLK_ESCAPE) return;
+                    // Répétition automatique du clavier : la touche est
+                    // déjà enfoncée, ce n'est pas un nouvel appui.
+                    if (event.key.repeat) continue;
+                    if (keymap.button(event.key.key)) |button| gameboy.bus.setButton(button, down);
+                },
                 else => {},
             }
         }
