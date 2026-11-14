@@ -21,9 +21,19 @@ jobs:
       - name: Formatage
         run: zig fmt --check build.zig src tests
 
-      # Les ROMs de Blargg ne sont pas versionnées (test-roms/ est ignoré).
+      # Les ROMs de test ne sont pas versionnées (test-roms/ est ignoré).
       - name: ROMs de test
         run: git clone --depth 1 https://github.com/retrio/gb-test-roms test-roms/gb-test-roms
+
+      # dmg-acid2 : la ROM vient des releases (le dépôt n'a que le source),
+      # la référence d'un tag fixe, pour qu'un changement en amont ne
+      # casse pas la CI. curl et bash existent aussi sur le runner Windows.
+      - name: dmg-acid2
+        shell: bash
+        run: |
+          mkdir -p test-roms/dmg-acid2
+          curl -fsSL -o test-roms/dmg-acid2/dmg-acid2.gb https://github.com/mattcurrie/dmg-acid2/releases/download/v1.0/dmg-acid2.gb
+          curl -fsSL -o test-roms/dmg-acid2/reference-dmg.png https://raw.githubusercontent.com/mattcurrie/dmg-acid2/v1.0/img/reference-dmg.png
 
       - name: Tests
         run: zig build test -Drequire-test-roms --summary all

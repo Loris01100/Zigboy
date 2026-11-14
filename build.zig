@@ -39,26 +39,30 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{ .root_module = exe.root_module });
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
-    // Harnais Blargg (tests/blargg.zig), dans `zig build test` lui aussi.
-    // ReleaseSafe : des dizaines de millions d'instructions par ROM.
-    // ROMs dans test-roms/gb-test-roms, sautées si absentes, sauf avec
-    // -Drequire-test-roms (utilisé en CI) : une ROM manquante fait alors échouer.
+    // Harnais Blargg (tests/blargg.zig) et dmg-acid2 (tests/acid2.zig),
+    // dans `zig build test` tous les deux. ReleaseSafe : des dizaines de
+    // millions d'instructions par ROM, et les dépassements d'entier dans le
+    // cœur restent détectés. ROMs dans test-roms/, tests sautés si elles
+    // manquent, sauf avec -Drequire-test-roms (utilisé en CI) : une ROM
+    // manquante fait alors échouer.
     const require_test_roms = b.option(bool, "require-test-roms", "Échoue si une ROM de test manque") orelse false;
-    const blargg_options = b.addOptions();
-    blargg_options.addOption(bool, "require_test_roms", require_test_roms);
-    const blargg_optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+    const test_rom_options = b.addOptions();
+    test_rom_options.addOption(bool, "require_test_roms", require_test_roms);
+    const safe_optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+    const gb_safe = b.createModule(.{
+        .root_source_file = b.path("src/gb/gameboy.zig"),
+        .target = target,
+        .optimize = safe_optimize,
+    });
+
     const blargg_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/blargg.zig"),
             .target = target,
-            .optimize = blargg_optimize,
+            .optimize = safe_optimize,
             .imports = &.{
-                .{ .name = "gb", .module = b.createModule(.{
-                    .root_source_file = b.path("src/gb/gameboy.zig"),
-                    .target = target,
-                    .optimize = blargg_optimize,
-                }) },
-                .{ .name = "build_options", .module = blargg_options.createModule() },
+                .{ .name = "gb", .module = gb_safe },
+                .{ .name = "build_options", .module = test_rom_options.createModule() },
             },
         }),
     });
@@ -69,22 +73,36 @@ pub fn build(b: *std.Build) void {
     blargg_cmd.has_side_effects = true;
     test_step.dependOn(&blargg_cmd.step);
 
+    // zig build acid2 : seulement dmg-acid2 (et le décodeur PNG).
+    const acid2_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/acid2.zig"),
+            .target = target,
+            .optimize = safe_optimize,
+            .imports = &.{
+                .{ .name = "gb", .module = gb_safe },
+                .{ .name = "build_options", .module = test_rom_options.createModule() },
+            },
+        }),
+    });
+    const acid2_cmd = b.addRunArtifact(acid2_tests);
+    acid2_cmd.setCwd(b.path("."));
+    acid2_cmd.has_side_effects = true;
+    test_step.dependOn(&acid2_cmd.step);
+    const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 à la référence");
+    acid2_step.dependOn(&acid2_cmd.step);
+
     // zig build sst [-- 27 cb37] : SingleStepTests du CPU.
     // Données à cloner dans test-roms/sm83 (ignoré par git, voir tests/sst.zig).
     // Toujours en ReleaseSafe : 500 000 cas passent vite, et les
     // dépassements d'entier dans le CPU restent détectés.
-    const sst_optimize: std.builtin.OptimizeMode = .ReleaseSafe;
     const sst = b.addExecutable(.{
         .name = "sst",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/sst.zig"),
             .target = target,
-            .optimize = sst_optimize,
-            .imports = &.{.{ .name = "gb", .module = b.createModule(.{
-                .root_source_file = b.path("src/gb/gameboy.zig"),
-                .target = target,
-                .optimize = sst_optimize,
-            }) }},
+            .optimize = safe_optimize,
+            .imports = &.{.{ .name = "gb", .module = gb_safe }},
         }),
     });
     const sst_step = b.step("sst", "Lance les SingleStepTests du CPU");
@@ -93,29 +111,6 @@ pub fn build(b: *std.Build) void {
     sst_cmd.addArg("test-roms/sm83/v1");
     sst_cmd.addPassthruArgs();
     sst_step.dependOn(&sst_cmd.step);
-
-    // zig build acid2 : compare l'écran de dmg-acid2 à l'image de référence
-    // (voir tests/acid2.zig). Pas encore dans `zig build test` ni en CI :
-    // l'image ne sera juste qu'avec la fenêtre et les sprites.
-    const acid2_optimize: std.builtin.OptimizeMode = .ReleaseSafe;
-    const acid2 = b.addExecutable(.{
-        .name = "acid2",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/acid2.zig"),
-            .target = target,
-            .optimize = acid2_optimize,
-            .imports = &.{.{ .name = "gb", .module = b.createModule(.{
-                .root_source_file = b.path("src/gb/gameboy.zig"),
-                .target = target,
-                .optimize = acid2_optimize,
-            }) }},
-        }),
-    });
-    const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 à la référence");
-    const acid2_cmd = b.addRunArtifact(acid2);
-    acid2_cmd.setCwd(b.path("."));
-    acid2_cmd.has_side_effects = true;
-    acid2_step.dependOn(&acid2_cmd.step);
 
     // zig build doctor -- <rom.gb> <journal.log> : journal pour Gameboy Doctor
     // (voir tests/doctor.zig). ReleaseFast : plusieurs millions de lignes.
