@@ -20,6 +20,12 @@
 //! sur les lignes où elle a vraiment été dessinée : masquée quelques
 //! lignes puis réaffichée, elle reprend là où elle s'était arrêtée.
 //!
+//! Sprites : à chaque ligne, les 10 premiers sprites de l'OAM qui la
+//! couvrent en Y (quel que soit X) sont retenus. En chaque pixel, le
+//! premier opaque dans l'ordre X croissant puis index OAM croissant
+//! l'emporte ; la couleur 0 est transparente. Avec son bit de priorité,
+//! il passe derrière les couleurs 1 à 3 du fond et de la fenêtre.
+//!
 //! L'interruption STAT (« LCD STAT », IF bit 1) a plusieurs sources,
 //! activées par les bits 3 à 6 de STAT : mode 0, mode 1, mode 2, LY = LYC.
 //! Le matériel en fait un seul fil, le OU des sources activées, et ne lève
@@ -73,6 +79,10 @@ const stat_writable: u8 = 0x78;
 
 /// LCDC bit 0 (DMG) : fond et fenêtre affichés.
 const lcdc_bg_enable: u8 = 0x01;
+/// LCDC bit 1 : sprites affichés.
+const lcdc_obj_enable: u8 = 0x02;
+/// LCDC bit 2 : sprites de 8 × 16 (sinon 8 × 8).
+const lcdc_obj_size: u8 = 0x04;
 /// LCDC bit 3 : tilemap du fond en 0x9C00 (sinon 0x9800).
 const lcdc_bg_map: u8 = 0x08;
 /// LCDC bit 4 : tuiles en 0x8000, index non signé (sinon base 0x9000,
@@ -88,6 +98,37 @@ pub const screen_height = vblank_line;
 
 pub const vram_size = 0x2000;
 pub const oam_size = 0xA0;
+
+const sprite_count = oam_size / 4;
+/// Le PPU ne retient que 10 sprites par ligne.
+const max_sprites_per_line = 10;
+
+/// Octet 3 d'un sprite dans l'OAM (bits 0-3 : CGB seulement).
+/// Bit 7 : passe derrière les couleurs 1 à 3 du fond et de la fenêtre.
+const attr_bg_priority: u8 = 0x80;
+const attr_y_flip: u8 = 0x40;
+const attr_x_flip: u8 = 0x20;
+/// Bit 4 : palette OBP1 (sinon OBP0).
+const attr_palette: u8 = 0x10;
+
+/// Un sprite tel que stocké dans l'OAM (4 octets). Y et X sont décalés :
+/// le coin haut gauche est à l'écran en (X − 8, Y − 16), si bien que
+/// Y = 0 ou X = 0 cache entièrement le sprite.
+const Sprite = struct {
+    y: u8,
+    x: u8,
+    tile: u8,
+    attrs: u8,
+
+    fn fromOam(oam: *const [oam_size]u8, index: usize) Sprite {
+        const b = oam[index * 4 ..][0..4];
+        return .{ .y = b[0], .x = b[1], .tile = b[2], .attrs = b[3] };
+    }
+
+    fn lessX(_: void, a: Sprite, b: Sprite) bool {
+        return a.x < b.x;
+    }
+};
 
 pub const Ppu = struct {
     /// VRAM (0x8000..0x9FFF), indexée depuis 0.
@@ -225,13 +266,18 @@ pub const Ppu = struct {
     /// Dessine la ligne LY dans le framebuffer.
     pub fn renderLine(self: *Ppu) void {
         const row = &self.framebuffer[self.ly];
-        // DMG : fond et fenêtre désactivés = couleur 0 partout (passée
-        // par BGP). Les sprites, eux, resteront dessinés par-dessus.
-        if (self.lcdc & lcdc_bg_enable == 0) {
-            @memset(row, applyPalette(self.bgp, 0));
-            return;
-        }
+        // Indices de couleur (avant BGP) du fond et de la fenêtre : la
+        // priorité des sprites se décide sur eux, pas sur la teinte.
+        // DMG : LCDC bit 0 = 0, couleur 0 partout, sprites par-dessus.
+        var bg_colors: [screen_width]u2 = @splat(0);
         if (self.ly == self.wy) self.wy_triggered = true;
+        if (self.lcdc & lcdc_bg_enable != 0) self.renderBackground(&bg_colors);
+        for (row, bg_colors) |*pixel, color| pixel.* = applyPalette(self.bgp, color);
+        if (self.lcdc & lcdc_obj_enable != 0) self.renderSprites(row, &bg_colors);
+    }
+
+    /// Fond puis fenêtre de la ligne LY, en indices de couleur.
+    fn renderBackground(self: *Ppu, colors: *[screen_width]u2) void {
         // Premier pixel de l'écran couvert par la fenêtre. WX < 7 : elle
         // déborde à gauche et commence en x = 0, ses 7 − WX premières
         // colonnes cachées. WX > 166 : hors de l'écran.
@@ -244,16 +290,80 @@ pub const Ppu = struct {
         // Coordonnées dans la carte de fond 256 × 256 : les u8 reviennent
         // à 0 après 255, comme sur le matériel.
         const bg_y = self.ly +% self.scy;
-        for (row, 0..) |*pixel, x| {
-            const color = if (window_shown and x >= window_start)
+        for (colors, 0..) |*color, x| {
+            color.* = if (window_shown and x >= window_start)
                 // Colonne de la fenêtre : x − (WX − 7), sans passer par un
                 // nombre négatif quand WX < 7.
                 self.mapColor(window_map, @intCast(x + 7 - self.wx), self.window_line)
             else
                 self.mapColor(bg_map, @as(u8, @intCast(x)) +% self.scx, bg_y);
-            pixel.* = applyPalette(self.bgp, color);
         }
         if (window_shown) self.window_line +%= 1;
+    }
+
+    fn spriteHeight(self: *const Ppu) u8 {
+        return if (self.lcdc & lcdc_obj_size != 0) 16 else 8;
+    }
+
+    /// Les (au plus) 10 premiers sprites de l'OAM qui couvrent la ligne
+    /// LY, quel que soit leur X : un sprite hors de l'écran en X compte
+    /// quand même dans la limite.
+    fn selectSprites(self: *const Ppu, buf: *[max_sprites_per_line]Sprite) []Sprite {
+        // Y et LY décalés de 16 : pas de nombre négatif pour un sprite
+        // qui dépasse en haut de l'écran.
+        const line = @as(u16, self.ly) + 16;
+        const height = self.spriteHeight();
+        var n: usize = 0;
+        for (0..sprite_count) |i| {
+            const sprite = Sprite.fromOam(&self.oam, i);
+            if (line >= sprite.y and line < @as(u16, sprite.y) + height) {
+                buf[n] = sprite;
+                n += 1;
+                if (n == max_sprites_per_line) break;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// Sprites de la ligne LY, par-dessus `row`.
+    fn renderSprites(self: *const Ppu, row: *[screen_width]u2, bg_colors: *const [screen_width]u2) void {
+        var buf: [max_sprites_per_line]Sprite = undefined;
+        const sprites = self.selectSprites(&buf);
+        // Ordre de priorité (DMG) : X croissant, puis index OAM croissant.
+        // Le tri par insertion est stable et la sélection suit l'ordre de
+        // l'OAM : à X égal, l'ordre de l'OAM est conservé.
+        std.sort.insertion(Sprite, sprites, {}, Sprite.lessX);
+        for (row, bg_colors, 0..) |*pixel, bg_color, x| {
+            // Le premier sprite opaque en ce pixel gagne, même s'il passe
+            // derrière le fond : ceux de priorité plus basse restent cachés.
+            for (sprites) |sprite| {
+                const color = self.spritePixel(sprite, x) orelse continue;
+                const behind = sprite.attrs & attr_bg_priority != 0 and bg_color != 0;
+                if (!behind) {
+                    const palette = if (sprite.attrs & attr_palette != 0) self.obp1 else self.obp0;
+                    pixel.* = applyPalette(palette, color);
+                }
+                break;
+            }
+        }
+    }
+
+    /// Couleur du sprite en x sur la ligne LY, ou `null` s'il ne couvre
+    /// pas ce pixel ou s'il y est transparent (couleur 0).
+    fn spritePixel(self: *const Ppu, sprite: Sprite, x: usize) ?u2 {
+        // À l'écran, le sprite couvre x de X − 8 à X − 1.
+        if (x + 8 < sprite.x or x + 8 >= @as(usize, sprite.x) + 8) return null;
+        var col: u8 = @intCast(x + 8 - sprite.x);
+        const height = self.spriteHeight();
+        var line: u8 = @intCast(@as(u16, self.ly) + 16 - sprite.y);
+        if (sprite.attrs & attr_x_flip != 0) col = 7 - col;
+        if (sprite.attrs & attr_y_flip != 0) line = height - 1 - line;
+        // Toujours en 0x8000, index non signé. En 8 × 16, la tuile du
+        // haut est l'index pair, celle du bas la suivante (bit 0 ignoré) :
+        // ses 16 lignes sont contiguës en VRAM.
+        const tile = if (height == 16) sprite.tile & 0xFE else sprite.tile;
+        const color = self.tilePixel(@as(u16, tile) * 16, col, line);
+        return if (color == 0) null else color;
     }
 
     /// Nouvelle frame (ou écran éteint) : la fenêtre repart de sa ligne 0
@@ -821,4 +931,210 @@ test "fenêtre : repart de sa ligne 0 à chaque frame" {
     try expectEqual(@as(u2, 0), ppu.framebuffer[1][0]);
     try expectEqual(@as(u2, 3), ppu.framebuffer[2][0]);
     try expectEqual(@as(u8, 1), ppu.window_line);
+}
+
+/// Écrit le sprite `index` de l'OAM.
+fn setSprite(ppu: *Ppu, index: usize, y: u8, x: u8, tile: u8, attrs: u8) void {
+    @memcpy(ppu.oam[index * 4 ..][0..4], &[_]u8{ y, x, tile, attrs });
+}
+
+/// PPU avec fond (vide) et sprites 8 × 8 affichés, OBP0 identité.
+fn spritePpu() Ppu {
+    var ppu = testPpu(0x93);
+    ppu.obp0 = 0xE4;
+    return ppu;
+}
+
+/// Tuile pleine de la couleur `color`.
+fn writeSolidTile(ppu: *Ppu, tile_addr: u16, color: u2) void {
+    const lo: u8 = if (color & 1 != 0) 0xFF else 0;
+    const hi: u8 = if (color & 2 != 0) 0xFF else 0;
+    for (0..8) |row| {
+        ppu.vram[tile_addr + row * 2] = lo;
+        ppu.vram[tile_addr + row * 2 + 1] = hi;
+    }
+}
+
+test "sprites : coin haut gauche en (X − 8, Y − 16)" {
+    var ppu = spritePpu();
+    writeTestTile(&ppu, 0x0010);
+    setSprite(&ppu, 0, 16 + 5, 8 + 20, 1, 0);
+    ppu.ly = 4;
+    ppu.renderLine();
+    for (ppu.framebuffer[4]) |pixel| try expectEqual(@as(u2, 0), pixel);
+    ppu.ly = 5;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[5][19]);
+    try expectEqualSlices(u2, &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, ppu.framebuffer[5][20..28]);
+    try expectEqual(@as(u2, 0), ppu.framebuffer[5][28]);
+    ppu.ly = 13; // 8 lignes plus bas : sorti du sprite
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[13][23]);
+}
+
+test "sprites : à moitié hors de l'écran, à gauche et en haut" {
+    var ppu = spritePpu();
+    writeTestTile(&ppu, 0x0010);
+    setSprite(&ppu, 0, 16 - 3, 8 - 2, 1, 0); // coin en (-2, -3)
+    ppu.renderLine(); // ligne 3 du sprite, colonnes 2 à 7
+    try expectEqualSlices(u2, &.{ 2, 3, 0, 1, 2, 3, 0 }, ppu.framebuffer[0][0..7]);
+    ppu.ly = 5; // ligne 8 du sprite : en dehors
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[5][1]);
+}
+
+test "sprites : LCDC bit 1 = 0, pas de sprites" {
+    var ppu = spritePpu();
+    ppu.lcdc = 0x91;
+    writeSolidTile(&ppu, 0x0010, 3);
+    setSprite(&ppu, 0, 16, 8, 1, 0);
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][0]);
+}
+
+test "sprites : dessinés même si LCDC bit 0 = 0" {
+    var ppu = spritePpu();
+    ppu.lcdc = 0x92;
+    writeSolidTile(&ppu, 0x0010, 2);
+    setSprite(&ppu, 0, 16, 8, 1, attr_bg_priority);
+    ppu.renderLine();
+    // Fond éteint = couleur 0 : même un sprite « derrière » est visible.
+    try expectEqual(@as(u2, 2), ppu.framebuffer[0][0]);
+}
+
+test "sprites : 10 par ligne au plus, dans l'ordre de l'OAM, X ignoré" {
+    var ppu = spritePpu();
+    writeSolidTile(&ppu, 0x0010, 3);
+    setSprite(&ppu, 0, 16, 0, 1, 0); // X = 0 : invisible, mais compte
+    setSprite(&ppu, 1, 100, 8, 1, 0); // autre ligne : ne compte pas
+    for (2..12) |i| setSprite(&ppu, i, 16, @intCast(8 * i), 1, 0);
+    ppu.renderLine();
+    // Retenus : 0, puis 2 à 10. Le sprite 11 est le 11e : ignoré.
+    for (2..11) |i| try expectEqual(@as(u2, 3), ppu.framebuffer[0][8 * i - 8]);
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][8 * 11 - 8]);
+}
+
+test "sprites : 8 × 16, le bit 0 de l'index est ignoré" {
+    var ppu = spritePpu();
+    ppu.lcdc = 0x97;
+    writeSolidTile(&ppu, 0x0020, 1); // tuile 2 : haut
+    writeSolidTile(&ppu, 0x0030, 2); // tuile 3 : bas
+    setSprite(&ppu, 0, 16, 8, 3, 0); // index 3 -> tuiles 2 et 3
+    ppu.renderLine();
+    try expectEqual(@as(u2, 1), ppu.framebuffer[0][0]);
+    ppu.ly = 15;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 2), ppu.framebuffer[15][0]);
+    ppu.ly = 16;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[16][0]);
+    // En 8 × 8, la ligne 8 n'est plus couverte.
+    ppu.lcdc = 0x93;
+    ppu.ly = 8;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[8][0]);
+}
+
+test "sprites : retournements X et Y" {
+    var ppu = spritePpu();
+    writeTestTile(&ppu, 0x0010); // colonnes 0, 1, 2, 3, 0, 1, 2, 3
+    writeRowsTile(&ppu, 0x0020); // lignes 3, 2, 1, puis 0
+    setSprite(&ppu, 0, 16, 8, 1, attr_x_flip);
+    setSprite(&ppu, 1, 16, 8 + 8, 2, attr_y_flip);
+    ppu.renderLine();
+    try expectEqualSlices(u2, &.{ 3, 2, 1, 0, 3, 2, 1, 0 }, ppu.framebuffer[0][0..8]);
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][8]); // ligne 7 de la tuile
+    ppu.ly = 7; // ligne 0 de la tuile
+    ppu.renderLine();
+    try expectEqual(@as(u2, 3), ppu.framebuffer[7][8]);
+
+    // Y retourné en 8 × 16 : la tuile du bas passe en haut.
+    ppu.lcdc = 0x97;
+    writeSolidTile(&ppu, 0x0040, 1);
+    writeSolidTile(&ppu, 0x0050, 2);
+    setSprite(&ppu, 0, 0, 0, 0, 0);
+    setSprite(&ppu, 1, 16, 8, 4, attr_y_flip);
+    ppu.ly = 0;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 2), ppu.framebuffer[0][0]);
+}
+
+test "sprites : palette OBP0 ou OBP1 selon l'attribut" {
+    var ppu = spritePpu();
+    writeSolidTile(&ppu, 0x0010, 1);
+    ppu.obp0 = 0b00_00_10_00; // couleur 1 -> teinte 2
+    ppu.obp1 = 0b00_00_11_00; // couleur 1 -> teinte 3
+    setSprite(&ppu, 0, 16, 8, 1, 0);
+    setSprite(&ppu, 1, 16, 16, 1, attr_palette);
+    ppu.renderLine();
+    try expectEqual(@as(u2, 2), ppu.framebuffer[0][0]);
+    try expectEqual(@as(u2, 3), ppu.framebuffer[0][8]);
+}
+
+test "sprites : bit de priorité, derrière les couleurs 1 à 3 du fond" {
+    var ppu = spritePpu();
+    writeTestTile(&ppu, 0x0010); // fond : 0, 1, 2, 3, ...
+    ppu.vram[0x1800] = 1;
+    writeSolidTile(&ppu, 0x0020, 1); // sprite : couleur 1 partout
+    ppu.obp0 = 0x00; // couleur 1 -> teinte 0, pour la distinguer du fond
+    setSprite(&ppu, 0, 16, 8, 2, attr_bg_priority);
+    ppu.renderLine();
+    try expectEqualSlices(u2, &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, ppu.framebuffer[0][0..8]);
+    // Sans le bit, le sprite recouvre tout.
+    setSprite(&ppu, 0, 16, 8, 2, 0);
+    ppu.renderLine();
+    for (ppu.framebuffer[0][0..8]) |pixel| try expectEqual(@as(u2, 0), pixel);
+
+    // La comparaison porte sur l'indice de couleur, pas sur la teinte :
+    // BGP = 0x03 rend la couleur 0 noire et la couleur 1 blanche.
+    ppu.bgp = 0x03;
+    ppu.obp0 = 0x04; // couleur 1 -> teinte 1
+    setSprite(&ppu, 0, 16, 8, 2, attr_bg_priority);
+    ppu.renderLine();
+    try expectEqual(@as(u2, 1), ppu.framebuffer[0][0]); // fond couleur 0 : devant
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][1]); // fond couleur 1 : derrière
+}
+
+test "sprites : le X le plus petit gagne, puis l'index OAM le plus petit" {
+    var ppu = spritePpu();
+    writeSolidTile(&ppu, 0x0010, 1);
+    writeSolidTile(&ppu, 0x0020, 2);
+    writeSolidTile(&ppu, 0x0030, 3);
+    // Index 0 en X = 12, index 1 en X = 10 : le second gagne malgré son
+    // index plus grand.
+    setSprite(&ppu, 0, 16, 12, 1, 0);
+    setSprite(&ppu, 1, 16, 10, 2, 0);
+    // À X égal (X = 30), l'index 2 gagne sur l'index 3.
+    setSprite(&ppu, 2, 16, 30, 3, 0);
+    setSprite(&ppu, 3, 16, 30, 1, 0);
+    ppu.renderLine();
+    try expectEqualSlices(u2, &.{ 2, 2, 2, 2, 2, 2, 2, 2, 1, 1 }, ppu.framebuffer[0][2..12]);
+    for (ppu.framebuffer[0][22..30]) |pixel| try expectEqual(@as(u2, 3), pixel);
+}
+
+test "sprites : la couleur 0 laisse voir le sprite suivant" {
+    var ppu = spritePpu();
+    writeTestTile(&ppu, 0x0010); // 0, 1, 2, 3, ...
+    writeSolidTile(&ppu, 0x0020, 1);
+    ppu.obp0 = 0xE8; // couleur 1 -> teinte 2
+    ppu.obp1 = 0xE4;
+    setSprite(&ppu, 0, 16, 8, 1, attr_palette); // prioritaire
+    setSprite(&ppu, 1, 16, 8, 2, 0);
+    ppu.renderLine();
+    // Pixels 0 et 4 : le sprite 0 est transparent, le sprite 1 apparaît.
+    try expectEqualSlices(u2, &.{ 2, 1, 2, 3, 2, 1, 2, 3 }, ppu.framebuffer[0][0..8]);
+}
+
+test "sprites : caché derrière le fond, il cache aussi ceux de priorité plus basse" {
+    var ppu = spritePpu();
+    writeSolidTile(&ppu, 0x0010, 1); // fond : couleur 1 partout
+    ppu.vram[0x1800] = 1;
+    ppu.bgp = 0x04; // couleur 1 -> teinte 1
+    writeSolidTile(&ppu, 0x0020, 3);
+    setSprite(&ppu, 0, 16, 8, 2, attr_bg_priority); // gagne, mais derrière
+    setSprite(&ppu, 1, 16, 9, 2, 0); // devant le fond, mais perdant
+    ppu.renderLine();
+    try expectEqual(@as(u2, 1), ppu.framebuffer[0][3]);
+    // Au pixel 8, seul le sprite 1 couvre : il est visible.
+    try expectEqual(@as(u2, 3), ppu.framebuffer[0][8]);
 }
