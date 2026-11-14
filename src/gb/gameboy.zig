@@ -20,6 +20,8 @@ pub const timer = @import("timer.zig");
 pub const Timer = timer.Timer;
 pub const ppu = @import("ppu.zig");
 pub const Ppu = ppu.Ppu;
+pub const joypad = @import("joypad.zig");
+pub const Joypad = joypad.Joypad;
 pub const ppm = @import("ppm.zig");
 pub const writePpm = ppm.writePpm;
 
