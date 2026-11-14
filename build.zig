@@ -114,6 +114,24 @@ pub fn build(b: *std.Build) void {
     const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 à la référence");
     acid2_step.dependOn(&acid2_cmd.step);
 
+    // zig build tetris : parties de Tetris rejouées (tests/tetris.zig).
+    // ROM dans roms/ (non libre) : test sauté si elle manque, même avec
+    // -Drequire-test-roms, puisque la CI ne l'aura jamais.
+    const tetris_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tetris.zig"),
+            .target = target,
+            .optimize = safe_optimize,
+            .imports = &.{.{ .name = "gb", .module = gb_safe }},
+        }),
+    });
+    const tetris_cmd = b.addRunArtifact(tetris_tests);
+    tetris_cmd.setCwd(b.path("."));
+    tetris_cmd.has_side_effects = true;
+    test_step.dependOn(&tetris_cmd.step);
+    const tetris_step = b.step("tetris", "Rejoue des parties de Tetris et compare l'écran");
+    tetris_step.dependOn(&tetris_cmd.step);
+
     // zig build sst [-- 27 cb37] : SingleStepTests du CPU.
     // Données à cloner dans test-roms/sm83 (ignoré par git, voir tests/sst.zig).
     // Toujours en ReleaseSafe : 500 000 cas passent vite, et les
