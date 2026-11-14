@@ -15,6 +15,7 @@ const std = @import("std");
 const cartridge = @import("cartridge.zig");
 const Cartridge = cartridge.Cartridge;
 const Timer = @import("timer.zig").Timer;
+const Joypad = @import("joypad.zig").Joypad;
 const ppu_mod = @import("ppu.zig");
 const Ppu = ppu_mod.Ppu;
 
@@ -38,6 +39,8 @@ pub const Bus = struct {
     wram: [0x2000]u8 = @splat(0),
     hram: [0x7F]u8 = @splat(0),
     ie: u8 = 0,
+    /// P1/JOYP (0xFF00) : état des touches et sélection du groupe.
+    joypad: Joypad = .{},
     /// IF (0xFF0F) : interruptions demandées, une par bit (voir `Interrupt`).
     /// Seuls les 5 bits bas existent ; on les garde masqués ici.
     if_: u8 = 0,
@@ -117,6 +120,7 @@ pub const Bus = struct {
 
     fn readIo(self: *Bus, addr: u16) u8 {
         return switch (addr) {
+            0xFF00 => self.joypad.read(),
             0xFF01 => self.sb,
             // Sur DMG, les bits 1 à 6 de SC n'existent pas et se lisent à 1.
             0xFF02 => self.sc | 0x7E,
@@ -136,6 +140,7 @@ pub const Bus = struct {
 
     fn writeIo(self: *Bus, addr: u16, value: u8) void {
         switch (addr) {
+            0xFF00 => self.joypad.write(value),
             0xFF01 => self.sb = value,
             0xFF02 => {
                 self.sc = value;
@@ -295,6 +300,19 @@ test "timer : débordement de TIMA via le bus -> IF bit 2" {
     bus.tick(1);
     try std.testing.expectEqual(Interrupt.timer.mask(), bus.if_);
     try std.testing.expectEqual(@as(u8, 0x10), bus.read(0xFF05));
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "joypad : 0x20 en 0xFF00 puis lecture -> état de la croix" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+
+    bus.joypad.setButton(.left, true);
+    bus.joypad.setButton(.a, true); // groupe boutons : invisible ici
+    bus.write(0xFF00, 0x20); // bit 4 = 0 : croix sélectionnée
+    try std.testing.expectEqual(@as(u8, 0xED), bus.read(0xFF00)); // Gauche = bit 1
+    bus.write(0xFF00, 0x10); // bit 5 = 0 : boutons
+    try std.testing.expectEqual(@as(u8, 0xDE), bus.read(0xFF00)); // A = bit 0
     try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
 }
 
