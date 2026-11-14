@@ -2,9 +2,9 @@
 //!
 //! Boucle : on exécute des instructions jusqu'à la fin d'une image
 //! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
-//! une texture affichée à l'échelle ×4, puis on attend environ 16 ms.
-//! Cadence approximative : la synchronisation précise (59,73 Hz) viendra
-//! en phase 5.
+//! une texture affichée à l'échelle ×4, puis on attend l'échéance de
+//! l'image suivante (59,73 Hz, voir pacing.zig). Les FPS mesurés
+//! s'affichent dans le titre de la fenêtre.
 //!
 //! Seul cet exécutable dépend de SDL (`c`, les en-têtes traduits par
 //! translate-c) ; le cœur `gb` reste sans dépendance.
@@ -14,6 +14,7 @@ const gb = @import("gb");
 const c = @import("c");
 const palette = @import("palette.zig");
 const keymap = @import("keymap.zig");
+const pacing = @import("pacing.zig");
 
 // keymap.zig recopie les codes SDL pour rester testable sans SDL :
 // on vérifie ici qu'ils n'ont pas dérivé.
@@ -30,7 +31,7 @@ comptime {
 const scale = 4;
 /// Une image dure 70 224 dots, soit 17 556 M-cycles (~16,74 ms).
 const m_cycles_per_frame = gb.ppu.dots_per_frame / 4;
-const frame_delay_ms = 16;
+const ns_per_s = 1_000_000_000;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -71,7 +72,7 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlError("SDL_Init");
     defer c.SDL_Quit();
 
-    var title_buf: [64]u8 = undefined;
+    var title_buf: [96]u8 = undefined;
     const window_title = std.fmt.bufPrintSentinel(&title_buf, "Zigboy - {s}", .{title}, 0) catch "Zigboy";
 
     var window: ?*c.SDL_Window = null;
@@ -102,8 +103,14 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
     defer c.SDL_DestroyTexture(texture);
     // Agrandissement sans lissage : des pixels nets.
     if (!c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST)) return sdlError("SDL_SetTextureScaleMode");
+    // Pas de synchronisation verticale : c'est notre horloge qui cadence
+    // les images, pas la fréquence de l'écran (60, 144 Hz…).
+    _ = c.SDL_SetRenderVSync(renderer, 0);
 
     var pixels: palette.Pixels = undefined;
+    var deadline = c.SDL_GetTicksNS();
+    var fps_start = deadline;
+    var fps_frames: u32 = 0;
     while (true) {
         var event: c.SDL_Event = undefined;
         while (c.SDL_PollEvent(&event)) {
@@ -130,7 +137,22 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
         _ = c.SDL_RenderTexture(renderer, texture, null, null);
         _ = c.SDL_RenderPresent(renderer);
 
-        c.SDL_Delay(frame_delay_ms);
+        var now = c.SDL_GetTicksNS();
+        fps_frames += 1;
+        if (now - fps_start >= ns_per_s) {
+            const elapsed: f64 = @floatFromInt(now - fps_start);
+            const fps = @as(f64, @floatFromInt(fps_frames)) * ns_per_s / elapsed;
+            var buf: [96]u8 = undefined;
+            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS", .{ title, fps }, 0)) |t|
+                _ = c.SDL_SetWindowTitle(window, t)
+            else |_| {}
+            fps_start = now;
+            fps_frames = 0;
+        }
+
+        deadline = pacing.nextDeadline(deadline, now);
+        now = c.SDL_GetTicksNS();
+        if (deadline > now) c.SDL_DelayNS(deadline - now);
     }
 }
 
