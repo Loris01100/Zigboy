@@ -4,7 +4,8 @@
 //! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
 //! une texture affichée à l'échelle ×4, puis on attend l'échéance de
 //! l'image suivante (59,73 Hz, voir pacing.zig). Les FPS mesurés
-//! s'affichent dans le titre de la fenêtre.
+//! s'affichent dans le titre de la fenêtre. Tab maintenu accélère :
+//! plus d'attente, et une image affichée sur huit.
 //!
 //! Seul cet exécutable dépend de SDL (`c`, les en-têtes traduits par
 //! translate-c) ; le cœur `gb` reste sans dépendance.
@@ -25,6 +26,7 @@ comptime {
         .{ k.up, c.SDLK_UP },            .{ k.down, c.SDLK_DOWN },
         .{ k.x, c.SDLK_X },              .{ k.z, c.SDLK_Z },
         .{ k.@"return", c.SDLK_RETURN }, .{ k.backspace, c.SDLK_BACKSPACE },
+        .{ k.tab, c.SDLK_TAB },
     }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
 }
 
@@ -111,6 +113,8 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
     var deadline = c.SDL_GetTicksNS();
     var fps_start = deadline;
     var fps_frames: u32 = 0;
+    var turbo = false;
+    var frame_count: u64 = 0;
     while (true) {
         var event: c.SDL_Event = undefined;
         while (c.SDL_PollEvent(&event)) {
@@ -122,6 +126,14 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
                     // Répétition automatique du clavier : la touche est
                     // déjà enfoncée, ce n'est pas un nouvel appui.
                     if (event.key.repeat) continue;
+                    if (event.key.key == keymap.keys.tab) {
+                        turbo = down;
+                        // Au relâchement, l'échéance repart de maintenant :
+                        // sinon, restée loin dans le passé, elle ferait
+                        // enchaîner des images (ou se recaler) au hasard.
+                        if (!down) deadline = c.SDL_GetTicksNS();
+                        continue;
+                    }
                     if (keymap.button(event.key.key)) |button| gameboy.bus.setButton(button, down);
                 },
                 else => {},
@@ -129,13 +141,16 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
         }
 
         try runFrame(gameboy);
-        palette.toRgba(&gameboy.bus.ppu.framebuffer, &pixels);
+        frame_count += 1;
 
-        if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
-            return sdlError("SDL_UpdateTexture");
-        _ = c.SDL_RenderClear(renderer);
-        _ = c.SDL_RenderTexture(renderer, texture, null, null);
-        _ = c.SDL_RenderPresent(renderer);
+        if (!turbo or frame_count % pacing.turbo_present_every == 0) {
+            palette.toRgba(&gameboy.bus.ppu.framebuffer, &pixels);
+            if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
+                return sdlError("SDL_UpdateTexture");
+            _ = c.SDL_RenderClear(renderer);
+            _ = c.SDL_RenderTexture(renderer, texture, null, null);
+            _ = c.SDL_RenderPresent(renderer);
+        }
 
         var now = c.SDL_GetTicksNS();
         fps_frames += 1;
@@ -150,6 +165,8 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
             fps_frames = 0;
         }
 
+        // FPS ci-dessus : images *émulées*, affichées ou non.
+        if (turbo) continue;
         deadline = pacing.nextDeadline(deadline, now);
         now = c.SDL_GetTicksNS();
         if (deadline > now) c.SDL_DelayNS(deadline - now);

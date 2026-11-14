@@ -20,6 +20,8 @@ pub const keys = struct {
     pub const z: Keycode = 'z';
     pub const @"return": Keycode = '\r';
     pub const backspace: Keycode = 0x08;
+    /// Pas un bouton : l'accélération, tant qu'elle est maintenue.
+    pub const tab: Keycode = 0x09;
 };
 
 /// Le bouton associé à une touche, ou null si la touche ne sert à rien.
@@ -54,4 +56,5 @@ test "button : une autre touche ne fait rien" {
     try std.testing.expectEqual(@as(?Button, null), button('a'));
     try std.testing.expectEqual(@as(?Button, null), button(' '));
     try std.testing.expectEqual(@as(?Button, null), button(0x1B)); // Échap
+    try std.testing.expectEqual(@as(?Button, null), button(keys.tab)); // accélération
 }

@@ -31,6 +31,11 @@ pub fn nextDeadline(deadline: u64, now: u64) u64 {
     return next;
 }
 
+/// En accélération (Tab maintenu), on n'attend plus entre les images et
+/// on n'en affiche qu'une sur `turbo_present_every` : l'envoi à la carte
+/// graphique coûterait plus cher que l'émulation elle-même.
+pub const turbo_present_every = 8;
+
 const std = @import("std");
 
 test "frame_ns : 59,73 images par seconde" {
