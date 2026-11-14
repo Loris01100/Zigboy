@@ -70,7 +70,13 @@ const Case = struct {
 ///   (3 chez Ares, qui compte deux cycles d'arrêt, contre 1 chez nous :
 ///   le temps passé en HALT est compté à part, 1 M-cycle par `step`).
 ///   Le réveil et le HALT bug sont couverts par les tests de cpu.zig.
-/// - STOP : 1 octet au lieu de 2. Il dépend du joypad (phase 5).
+/// - STOP : revu en phase 5, avec le joypad. Les 1000 cas ont IF = 0 :
+///   aucune interruption en attente, donc STOP fait 2 octets selon les
+///   Pan Docs (et SameBoy). Ares le traite en 1 octet + 2 cycles d'arrêt,
+///   comme HALT : PC (+1 au lieu de +2) et M-cycles (3 au lieu de 1)
+///   diffèrent, les registres et la RAM sont justes. Les variantes de
+///   l'organigramme (touche tenue, interruption en attente, réveil, DIV)
+///   sont couvertes par les tests de cpu.zig et gameboy.zig.
 const skipped = [_]u8{ 0x10, 0x76 };
 
 var bus: FlatBus = undefined;

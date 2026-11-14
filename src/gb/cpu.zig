@@ -54,7 +54,7 @@ pub const Cpu = struct {
     /// « HALT bug » : le prochain fetch lit l'octet sans avancer PC,
     /// qui est donc lu deux fois.
     halt_bug: bool,
-    /// STOP : mode basse consommation jusqu'à un appui sur un bouton (phase 5).
+    /// STOP : mode basse consommation jusqu'à un appui sur un bouton.
     stopped: bool,
 
     /// État post-boot d'une DMG (on saute la ROM de boot).
@@ -122,7 +122,11 @@ pub const Cpu = struct {
     /// En STOP, ou en HALT sans interruption en attente, le CPU est à
     /// l'arrêt : 1 M-cycle sans rien exécuter.
     pub fn step(self: *Cpu, bus: anytype) Error!u8 {
-        if (self.stopped) return 1;
+        // STOP ne se réveille que sur une touche, quels que soient IE et IF.
+        if (self.stopped) {
+            if (!buttonHeld(bus)) return 1;
+            self.stopped = false;
+        }
         // HALT se réveille dès que IE & IF != 0, que IME vaille 0 ou 1.
         // Avec IME = 1, l'interruption est prise juste après (+1 M-cycle
         // pour sortir de HALT) ; avec IME = 0, on reprend simplement à
@@ -171,6 +175,12 @@ pub const Cpu = struct {
     /// Interruptions demandées (IF) et autorisées (IE).
     fn pendingInterrupts(bus: anytype) u8 {
         return bus.read(0xFFFF) & bus.read(0xFF0F) & 0x1F;
+    }
+
+    /// Une touche du groupe sélectionné est-elle tenue ? Lue dans P1
+    /// (0xFF00) : une des lignes P10-P13 est alors à 0.
+    fn buttonHeld(bus: anytype) bool {
+        return bus.read(0xFF00) & 0x0F != 0x0F;
     }
 
     fn fetch(self: *Cpu, bus: anytype) u8 {
@@ -511,9 +521,22 @@ pub const Cpu = struct {
             return 1;
         }
 
-        // STOP : suivi d'un octet ignoré (normalement 0x00)
+        // STOP (organigramme des Pan Docs, DMG) : sa longueur et son effet
+        // dépendent d'une touche tenue (ligne P10-P13 à 0) et d'une
+        // interruption en attente. L'octet qui suit (normalement 0x00)
+        // est sauté quand aucune interruption n'attend.
         if (op == 0x10) {
-            _ = self.fetch(bus);
+            const pending = pendingInterrupts(bus) != 0;
+            if (buttonHeld(bus)) {
+                // Le mode STOP n'est pas atteint : rien, ou un simple HALT.
+                if (!pending) {
+                    _ = self.fetch(bus);
+                    self.halted = true;
+                }
+                return 1;
+            }
+            if (!pending) _ = self.fetch(bus);
+            bus.write(0xFF04, 0); // DIV est remis à 0
             self.stopped = true;
             return 1;
         }
@@ -1522,6 +1545,35 @@ test "STOP : 2 octets, le CPU s'arrête" {
     try expectEqual(@as(u16, 0xC002), cpu.pc);
     _ = try cpu.step(&bus);
     try expectEqual(@as(u16, 0xC002), cpu.pc);
+}
+
+test "STOP avec une interruption en attente : 1 octet, le CPU s'arrête" {
+    var buf: [32 * 1024]u8 = undefined;
+    var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x04 });
+    bus.write(0xFFFF, 0x04);
+    bus.requestInterrupt(.timer);
+    _ = try cpu.step(&bus);
+    try expectEqual(true, cpu.stopped);
+    try expectEqual(@as(u16, 0xC001), cpu.pc);
+}
+
+test "STOP avec une touche tenue : HALT (2 octets) ou rien (1 octet)" {
+    var buf: [32 * 1024]u8 = undefined;
+    var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x10, 0x04 });
+    bus.setButton(.start, true); // les deux groupes sont sélectionnés au démarrage
+
+    _ = try cpu.step(&bus); // pas d'interruption : HALT, octet suivant sauté
+    try expectEqual(false, cpu.stopped);
+    try expectEqual(true, cpu.halted);
+    try expectEqual(@as(u16, 0xC002), cpu.pc);
+
+    // setButton a levé IF bit 4 : avec IE, HALT se réveille, puis le
+    // second STOP voit l'interruption en attente et ne fait rien.
+    bus.write(0xFFFF, 0x10);
+    _ = try cpu.step(&bus);
+    try expectEqual(false, cpu.halted);
+    try expectEqual(false, cpu.stopped);
+    try expectEqual(@as(u16, 0xC003), cpu.pc);
 }
 
 test "interruption : IME = 0, bit effacé de IF, PC empilé, saut au vecteur" {

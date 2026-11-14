@@ -93,6 +93,53 @@ test "step : le débordement de TIMA réveille HALT et déclenche l'interruption
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.if_ & Interrupt.timer.mask());
 }
 
+test "joypad : une touche réveille HALT et l'interruption saute en 0x0060" {
+    var buf: [32 * 1024]u8 = undefined;
+    // EI ; HALT, puis NOP.
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0xFB, 0x76 }));
+    gameboy.bus.write(0xFFFF, Interrupt.joypad.mask());
+    gameboy.bus.write(0xFF00, 0x10); // boutons sélectionnés
+
+    for (0..2) |_| _ = try gameboy.step(); // EI, HALT
+    for (0..10) |_| _ = try gameboy.step();
+    try std.testing.expect(gameboy.cpu.halted);
+
+    gameboy.bus.setButton(.b, true);
+    _ = try gameboy.step();
+    try std.testing.expect(!gameboy.cpu.halted);
+    try std.testing.expectEqual(@as(u16, 0x0060), gameboy.cpu.pc);
+}
+
+test "joypad : STOP dort jusqu'à l'appui d'une touche, même avec IE = 0" {
+    var buf: [32 * 1024]u8 = undefined;
+    // STOP 00 ; INC A.
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x10, 0x00, 0x3C }));
+    gameboy.bus.write(0xFF00, 0x20); // croix sélectionnée
+    for (0..20) |_| _ = try gameboy.step(); // DIV avance pendant ce temps
+    try std.testing.expect(gameboy.cpu.stopped);
+    try std.testing.expectEqual(@as(u16, 0x0102), gameboy.cpu.pc);
+
+    // Une touche d'un groupe non sélectionné ne réveille pas STOP.
+    gameboy.bus.setButton(.a, true);
+    _ = try gameboy.step();
+    try std.testing.expect(gameboy.cpu.stopped);
+
+    gameboy.bus.setButton(.up, true);
+    const a = gameboy.cpu.a;
+    _ = try gameboy.step(); // réveil puis INC A
+    try std.testing.expect(!gameboy.cpu.stopped);
+    try std.testing.expectEqual(a +% 1, gameboy.cpu.a);
+}
+
+test "STOP remet DIV à 0" {
+    var buf: [32 * 1024]u8 = undefined;
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x10, 0x00 }));
+    gameboy.bus.timer.counter = 0x1234;
+    _ = try gameboy.step();
+    try std.testing.expect(gameboy.cpu.stopped);
+    try std.testing.expectEqual(@as(u8, 0), gameboy.bus.read(0xFF04));
+}
+
 test {
     // Inclut les blocs `test` des fichiers ré-exportés par ce module.
     std.testing.refAllDecls(@This());

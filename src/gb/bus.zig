@@ -15,7 +15,9 @@ const std = @import("std");
 const cartridge = @import("cartridge.zig");
 const Cartridge = cartridge.Cartridge;
 const Timer = @import("timer.zig").Timer;
-const Joypad = @import("joypad.zig").Joypad;
+const joypad_mod = @import("joypad.zig");
+const Joypad = joypad_mod.Joypad;
+const Button = joypad_mod.Button;
 const ppu_mod = @import("ppu.zig");
 const Ppu = ppu_mod.Ppu;
 
@@ -112,6 +114,12 @@ pub const Bus = struct {
         if (irq.stat) self.requestInterrupt(.lcd_stat);
     }
 
+    /// Point d'entrée du frontend : appuie ou relâche une touche, et
+    /// demande l'interruption joypad sur un front descendant de P10-P13.
+    pub fn setButton(self: *Bus, button: Button, down: bool) void {
+        if (self.joypad.setButton(button, down)) self.requestInterrupt(.joypad);
+    }
+
     /// Lève le drapeau d'une interruption dans IF. Appelée par le timer,
     /// le PPU, le joypad... Le CPU décidera de la servir selon IME et IE.
     pub fn requestInterrupt(self: *Bus, interrupt: Interrupt) void {
@@ -140,7 +148,7 @@ pub const Bus = struct {
 
     fn writeIo(self: *Bus, addr: u16, value: u8) void {
         switch (addr) {
-            0xFF00 => self.joypad.write(value),
+            0xFF00 => if (self.joypad.write(value)) self.requestInterrupt(.joypad),
             0xFF01 => self.sb = value,
             0xFF02 => {
                 self.sc = value;
@@ -303,12 +311,29 @@ test "timer : débordement de TIMA via le bus -> IF bit 2" {
     try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
 }
 
+test "joypad : une touche du groupe sélectionné lève IF bit 4, sinon rien" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+    bus.write(0xFF00, 0x20); // croix sélectionnée
+
+    bus.setButton(.start, true); // groupe boutons : non sélectionné
+    try std.testing.expectEqual(@as(u8, 0x00), bus.if_);
+
+    bus.setButton(.right, true);
+    try std.testing.expectEqual(@as(u8, 0x10), bus.if_);
+
+    // Start est tenu : sélectionner les boutons crée un front descendant.
+    bus.if_ = 0;
+    bus.write(0xFF00, 0x10);
+    try std.testing.expectEqual(@as(u8, 0x10), bus.if_);
+}
+
 test "joypad : 0x20 en 0xFF00 puis lecture -> état de la croix" {
     var buf: [32 * 1024]u8 = undefined;
     var bus = try testBus(&buf);
 
-    bus.joypad.setButton(.left, true);
-    bus.joypad.setButton(.a, true); // groupe boutons : invisible ici
+    _ = bus.joypad.setButton(.left, true);
+    _ = bus.joypad.setButton(.a, true); // groupe boutons : invisible ici
     bus.write(0xFF00, 0x20); // bit 4 = 0 : croix sélectionnée
     try std.testing.expectEqual(@as(u8, 0xED), bus.read(0xFF00)); // Gauche = bit 1
     bus.write(0xFF00, 0x10); // bit 5 = 0 : boutons
