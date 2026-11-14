@@ -14,6 +14,12 @@
 //! Chaque ligne visible est dessinée d'un coup dans `framebuffer` au
 //! passage en mode 0 (`renderLine`), avec les registres du moment.
 //!
+//! La fenêtre est une seconde couche de tuiles, sans défilement, posée
+//! sur le fond à partir de l'écran (WX − 7, WY) jusqu'aux bords droit et
+//! bas. Elle a sa propre ligne courante (`window_line`), qui n'avance que
+//! sur les lignes où elle a vraiment été dessinée : masquée quelques
+//! lignes puis réaffichée, elle reprend là où elle s'était arrêtée.
+//!
 //! L'interruption STAT (« LCD STAT », IF bit 1) a plusieurs sources,
 //! activées par les bits 3 à 6 de STAT : mode 0, mode 1, mode 2, LY = LYC.
 //! Le matériel en fait un seul fil, le OU des sources activées, et ne lève
@@ -72,6 +78,10 @@ const lcdc_bg_map: u8 = 0x08;
 /// LCDC bit 4 : tuiles en 0x8000, index non signé (sinon base 0x9000,
 /// index signé).
 const lcdc_tile_data: u8 = 0x10;
+/// LCDC bit 5 : fenêtre affichée.
+const lcdc_window_enable: u8 = 0x20;
+/// LCDC bit 6 : tilemap de la fenêtre en 0x9C00 (sinon 0x9800).
+const lcdc_window_map: u8 = 0x40;
 
 pub const screen_width = 160;
 pub const screen_height = vblank_line;
@@ -129,6 +139,13 @@ pub const Ppu = struct {
     /// WY, WX (0xFF4A, 0xFF4B) : position de la fenêtre (X décalé de 7).
     wy: u8 = 0,
     wx: u8 = 0,
+    /// LY a valu WY depuis le début de la frame. La fenêtre ne s'affiche
+    /// qu'après : remettre WY sous LY en cours de frame ne la fait pas
+    /// apparaître.
+    wy_triggered: bool = false,
+    /// Ligne de la fenêtre à dessiner (compteur interne, distinct de LY).
+    /// N'avance que sur les lignes où la fenêtre a été dessinée.
+    window_line: u8 = 0,
 
     /// Fait avancer le PPU de `dots` cycles d'horloge.
     /// Renvoie les interruptions à lever.
@@ -197,6 +214,7 @@ pub const Ppu = struct {
                 } else if (self.ly == vblank_line) {
                     self.mode = .vblank;
                     self.frame_ready = true;
+                    self.resetWindow();
                     irq.vblank = true;
                 }
             },
@@ -213,19 +231,41 @@ pub const Ppu = struct {
             @memset(row, applyPalette(self.bgp, 0));
             return;
         }
+        if (self.ly == self.wy) self.wy_triggered = true;
+        // Premier pixel de l'écran couvert par la fenêtre. WX < 7 : elle
+        // déborde à gauche et commence en x = 0, ses 7 − WX premières
+        // colonnes cachées. WX > 166 : hors de l'écran.
+        const window_start: u16 = self.wx -| 7;
+        const window_shown = self.lcdc & lcdc_window_enable != 0 and
+            self.wy_triggered and window_start < screen_width;
+
+        const bg_map = mapBase(self.lcdc & lcdc_bg_map != 0);
+        const window_map = mapBase(self.lcdc & lcdc_window_map != 0);
         // Coordonnées dans la carte de fond 256 × 256 : les u8 reviennent
         // à 0 après 255, comme sur le matériel.
         const bg_y = self.ly +% self.scy;
         for (row, 0..) |*pixel, x| {
-            const bg_x = @as(u8, @intCast(x)) +% self.scx;
-            pixel.* = applyPalette(self.bgp, self.bgColor(bg_x, bg_y));
+            const color = if (window_shown and x >= window_start)
+                // Colonne de la fenêtre : x − (WX − 7), sans passer par un
+                // nombre négatif quand WX < 7.
+                self.mapColor(window_map, @intCast(x + 7 - self.wx), self.window_line)
+            else
+                self.mapColor(bg_map, @as(u8, @intCast(x)) +% self.scx, bg_y);
+            pixel.* = applyPalette(self.bgp, color);
         }
+        if (window_shown) self.window_line +%= 1;
     }
 
-    /// Indice de couleur (0 à 3, avant palette) du pixel (x, y) de la
-    /// carte de fond.
-    fn bgColor(self: *const Ppu, x: u8, y: u8) u2 {
-        const map_base: u16 = if (self.lcdc & lcdc_bg_map != 0) 0x1C00 else 0x1800;
+    /// Nouvelle frame (ou écran éteint) : la fenêtre repart de sa ligne 0
+    /// et attend de nouveau que LY atteigne WY.
+    fn resetWindow(self: *Ppu) void {
+        self.wy_triggered = false;
+        self.window_line = 0;
+    }
+
+    /// Indice de couleur (0 à 3, avant palette) du pixel (x, y) d'une
+    /// carte de tuiles (fond ou fenêtre) commençant en `map_base`.
+    fn mapColor(self: *const Ppu, map_base: u16, x: u8, y: u8) u2 {
         // La carte fait 32 × 32 tuiles de 8 × 8 pixels.
         const tile_index = self.vram[map_base + @as(u16, y / 8) * 32 + x / 8];
         return self.tilePixel(self.tileAddress(tile_index), x % 8, y % 8);
@@ -285,6 +325,7 @@ pub const Ppu = struct {
                     self.dot = 0;
                     self.ly = 0;
                     self.mode = .hblank;
+                    self.resetWindow();
                 } else if (!was_on and self.enabled()) {
                     // Rallumage : début de la ligne 0 (dot et LY déjà à 0).
                     self.mode = .oam_scan;
@@ -309,6 +350,12 @@ pub const Ppu = struct {
         return irq;
     }
 };
+
+/// Début (dans la VRAM) d'une tilemap : 0x9C00 si le bit de LCDC
+/// correspondant est à 1, sinon 0x9800.
+fn mapBase(high: bool) u16 {
+    return if (high) 0x1C00 else 0x1800;
+}
 
 /// Une palette DMG = 4 teintes de 2 bits : bits 1-0 pour la couleur 0,
 /// bits 3-2 pour la couleur 1, etc.
@@ -664,4 +711,114 @@ test "fond : LCDC bit 0 = 0, couleur 0 partout" {
     @memset(ppu.vram[0x1800..0x1C00], 1);
     ppu.renderLine();
     for (ppu.framebuffer[0]) |pixel| try expectEqual(@as(u2, 3), pixel);
+}
+
+/// Tuile de test pour la fenêtre : ligne 0 en couleur 3, ligne 1 en
+/// couleur 2, ligne 2 en couleur 1, le reste en couleur 0. On voit ainsi
+/// quelle ligne de la fenêtre a été dessinée.
+fn writeRowsTile(ppu: *Ppu, tile_addr: u16) void {
+    @memset(ppu.vram[tile_addr..][0..16], 0);
+    ppu.vram[tile_addr + 0] = 0xFF;
+    ppu.vram[tile_addr + 1] = 0xFF;
+    ppu.vram[tile_addr + 3] = 0xFF;
+    ppu.vram[tile_addr + 4] = 0xFF;
+}
+
+test "fenêtre : commence en (WX − 7, WY), tilemap choisie par LCDC bit 6" {
+    // Fond : carte 0x9800 à 0 (tuile vide). Fenêtre : carte 0x9C00 à 1.
+    var ppu = testPpu(0xF1);
+    writeTestTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 7 + 20;
+    ppu.wy = 3;
+    ppu.ly = 2;
+    ppu.renderLine();
+    for (ppu.framebuffer[2]) |pixel| try expectEqual(@as(u2, 0), pixel);
+    ppu.ly = 3;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 0), ppu.framebuffer[3][19]);
+    try expectEqualSlices(u2, &.{ 0, 1, 2, 3, 0, 1, 2, 3 }, ppu.framebuffer[3][20..28]);
+    try expectEqual(@as(u2, 3), ppu.framebuffer[3][159]);
+
+    // LCDC bit 6 = 0 : la fenêtre lit la carte 0x9800, vide.
+    ppu.lcdc = 0xB1;
+    ppu.ly = 4;
+    ppu.renderLine();
+    for (ppu.framebuffer[4]) |pixel| try expectEqual(@as(u2, 0), pixel);
+}
+
+test "fenêtre : LCDC bit 5 = 0, pas de fenêtre" {
+    var ppu = testPpu(0xD1);
+    writeTestTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 7;
+    ppu.renderLine();
+    for (ppu.framebuffer[0]) |pixel| try expectEqual(@as(u2, 0), pixel);
+}
+
+test "fenêtre : WX < 7, les premières colonnes sont cachées" {
+    var ppu = testPpu(0xF1);
+    writeTestTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 4; // colonne 3 de la fenêtre en x = 0
+    ppu.renderLine();
+    try expectEqualSlices(u2, &.{ 3, 0, 1, 2, 3 }, ppu.framebuffer[0][0..5]);
+}
+
+test "fenêtre : le compteur de ligne n'avance que si elle est dessinée" {
+    var ppu = testPpu(0xF1);
+    writeRowsTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 7;
+    ppu.renderLine(); // LY 0 : ligne 0 de la fenêtre
+    try expectEqual(@as(u2, 3), ppu.framebuffer[0][0]);
+
+    ppu.lcdc = 0xD1; // LY 1 : fenêtre masquée par LCDC
+    ppu.ly = 1;
+    ppu.renderLine();
+    ppu.lcdc = 0xF1;
+    ppu.wx = 167; // LY 2 : fenêtre hors de l'écran
+    ppu.ly = 2;
+    ppu.renderLine();
+    try expectEqual(@as(u8, 1), ppu.window_line);
+
+    ppu.wx = 7; // LY 3 : reprend à sa ligne 1, pas à la ligne 3
+    ppu.ly = 3;
+    ppu.renderLine();
+    try expectEqual(@as(u2, 2), ppu.framebuffer[3][0]);
+    try expectEqual(@as(u8, 2), ppu.window_line);
+}
+
+test "fenêtre : n'apparaît qu'une fois LY = WY atteint dans la frame" {
+    var ppu = testPpu(0xF1);
+    writeRowsTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 7;
+    ppu.wy = 100;
+    gotoLine(&ppu, 10);
+    // WY repasse sous LY en cours de frame : LY = WY n'a jamais eu lieu.
+    ppu.wy = 5;
+    _ = ppu.tick(drawing_end);
+    try expectEqual(@as(u2, 0), ppu.framebuffer[10][0]);
+    try expectEqual(@as(u8, 0), ppu.window_line);
+}
+
+test "fenêtre : repart de sa ligne 0 à chaque frame" {
+    var ppu = testPpu(0xF1);
+    writeRowsTile(&ppu, 0x0010);
+    @memset(ppu.vram[0x1C00..0x2000], 1);
+    ppu.wx = 7;
+    ppu.wy = 2;
+    gotoLine(&ppu, 4); // lignes 2 et 3 dessinées avec la fenêtre
+    try expectEqual(@as(u2, 0), ppu.framebuffer[1][0]);
+    try expectEqual(@as(u2, 3), ppu.framebuffer[2][0]);
+    try expectEqual(@as(u2, 2), ppu.framebuffer[3][0]);
+    try expectEqual(@as(u8, 2), ppu.window_line);
+
+    // Jusqu'au début de la ligne 3 de la frame suivante.
+    for (0..lines_per_frame - 4 + 3) |_| _ = ppu.tick(dots_per_line);
+    try expectEqual(@as(u8, 3), ppu.ly);
+    try expectEqual(@as(u2, 0), ppu.framebuffer[1][0]);
+    try expectEqual(@as(u2, 3), ppu.framebuffer[2][0]);
+    try expectEqual(@as(u8, 1), ppu.window_line);
 }
