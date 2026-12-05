@@ -42,6 +42,7 @@
 //! bloque, mais dmg-acid2 n'en a pas besoin.
 
 const std = @import("std");
+const state = @import("state.zig");
 
 pub const Mode = enum(u2) {
     hblank = 0,
@@ -187,6 +188,16 @@ pub const Ppu = struct {
     /// Ligne de la fenêtre à dessiner (compteur interne, distinct de LY).
     /// N'avance que sur les lignes où la fenêtre a été dessinée.
     window_line: u8 = 0,
+
+    /// Tout, framebuffer compris : après un chargement, l'écran montre
+    /// l'image de la sauvegarde sans attendre la frame suivante.
+    pub fn serialize(self: *const Ppu, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.write(w, self);
+    }
+
+    pub fn deserialize(self: *Ppu, r: *std.Io.Reader) state.ReadError!void {
+        try state.read(r, self);
+    }
 
     /// Fait avancer le PPU de `dots` cycles d'horloge.
     /// Renvoie les interruptions à lever.

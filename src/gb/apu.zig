@@ -41,6 +41,7 @@
 //! et re-déclencher le canal 3 pendant une lecture ne corrompt pas sa RAM.
 
 const std = @import("std");
+const state = @import("state.zig");
 
 /// M-cycles par seconde : l'horloge de 4 194 304 Hz divisée par 4.
 pub const m_cycles_per_second = 1_048_576;
@@ -333,6 +334,21 @@ pub const Apu = struct {
     sample_len: usize = 0,
     /// Échantillons perdus faute de place dans `sample_buf`.
     dropped_samples: u64 = 0,
+
+    /// Champs de la sortie audio : propres au frontend (fréquence,
+    /// filtre, tampon), pas à l'état de la machine. Non sauvegardés.
+    const output_fields: []const []const u8 = &.{
+        "sample_rate", "phase",     "sums",       "sum_count",  "hpf_factor",
+        "hpf_left",    "hpf_right", "sample_buf", "sample_len", "dropped_samples",
+    };
+
+    pub fn serialize(self: *const Apu, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.writeFields(w, self, output_fields);
+    }
+
+    pub fn deserialize(self: *Apu, r: *std.Io.Reader) state.ReadError!void {
+        try state.readFields(r, self, output_fields);
+    }
 
     pub fn read(self: *const Apu, addr: u16) u8 {
         return switch (addr) {

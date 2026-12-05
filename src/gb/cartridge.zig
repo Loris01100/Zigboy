@@ -8,6 +8,7 @@
 //!   0x014D          checksum de l'en-tête (0x0134..0x014C)
 
 const std = @import("std");
+const state = @import("state.zig");
 
 pub const Error = error{
     /// Le fichier est trop court pour contenir un en-tête.
@@ -430,6 +431,49 @@ pub const Cartridge = union(enum) {
             .rom_only => {},
             inline .mbc1, .mbc3, .mbc5 => |*c| c.ram_dirty = false,
         }
+    }
+
+    // --- Sauvegarde d'état (voir state.zig) ------------------------------
+
+    const Kind = @typeInfo(Cartridge).@"union".tag_type.?;
+
+    /// Champs du contrôleur jamais écrits tels quels : la ROM (une slice,
+    /// et elle ne change pas), la taille de RAM et le rumble (tirés de
+    /// l'en-tête), la RAM (écrite à part, sur sa taille utile seulement)
+    /// et `ram_dirty`, qui concerne le .sav et pas la machine : charger
+    /// un état ne réécrit pas le .sav tant que le jeu n'a pas sauvegardé.
+    const unsaved: []const []const u8 = &.{ "rom", "ram_size", "ram", "ram_dirty", "rumble" };
+
+    /// Le type de contrôleur, ses registres, puis la RAM externe.
+    pub fn serialize(self: *const Cartridge, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.write(w, &@as(Kind, self.*));
+        switch (self.*) {
+            .rom_only => {},
+            inline .mbc1, .mbc3, .mbc5 => |*c| {
+                try state.writeFields(w, c, unsaved);
+                try w.writeAll(c.ram[0..c.ram_size]);
+            },
+        }
+    }
+
+    /// Refuse (`InvalidState`) un état écrit pour un autre contrôleur.
+    pub fn deserialize(self: *Cartridge, r: *std.Io.Reader) state.ReadError!void {
+        var kind: Kind = undefined;
+        try state.read(r, &kind);
+        if (kind != @as(Kind, self.*)) return error.InvalidState;
+        switch (self.*) {
+            .rom_only => {},
+            inline .mbc1, .mbc3, .mbc5 => |*c| {
+                try state.readFields(r, c, unsaved);
+                try r.readSliceAll(c.ram[0..c.ram_size]);
+            },
+        }
+    }
+
+    /// CRC-32 de toute la ROM : un état ne se charge que sur la ROM qui
+    /// l'a produit.
+    pub fn romCrc(self: *const Cartridge) u32 {
+        return std.hash.Crc32.hash(self.romBytes());
     }
 
     fn romBytes(self: *const Cartridge) []const u8 {

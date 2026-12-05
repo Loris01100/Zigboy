@@ -24,6 +24,7 @@ pub const apu = @import("apu.zig");
 pub const Apu = apu.Apu;
 pub const joypad = @import("joypad.zig");
 pub const Joypad = joypad.Joypad;
+pub const state = @import("state.zig");
 pub const ppm = @import("ppm.zig");
 pub const writePpm = ppm.writePpm;
 
@@ -51,6 +52,51 @@ pub const GameBoy = struct {
         self.bus.tick(m_cycles);
         return m_cycles;
     }
+
+    // --- Sauvegardes d'état ----------------------------------------------
+    // Fichier : "ZGBS", version (u16), CRC-32 de la ROM (u32), puis le CPU
+    // et le bus (voir les `serialize` de chaque composant et state.zig).
+    // Comme pour le .sav, le cœur ne touche pas au disque : le frontend
+    // fournit où écrire et les octets à relire.
+
+    /// Écrit tout l'état de la machine dans `w`. À appeler entre deux
+    /// `step` : un état est toujours pris à la frontière d'une instruction.
+    pub fn saveState(self: *const GameBoy, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(state.magic);
+        try w.writeInt(u16, state.version, .little);
+        try w.writeInt(u32, self.bus.cart.romCrc(), .little);
+        try self.cpu.serialize(w);
+        try self.bus.serialize(w);
+    }
+
+    /// Recharge un état écrit par `saveState`. Tout ou rien : en cas
+    /// d'erreur, la machine est intacte. Le décodage se fait dans une
+    /// copie (allouée avec `gpa`), recopiée seulement s'il réussit.
+    /// Les touches appuyées et la sortie audio ne sont pas touchées.
+    pub fn loadState(self: *GameBoy, gpa: std.mem.Allocator, bytes: []const u8) LoadStateError!void {
+        var r: std.Io.Reader = .fixed(bytes);
+        const head = r.take(state.magic.len) catch return error.NotAState;
+        if (!std.mem.eql(u8, head, state.magic)) return error.NotAState;
+        if (try r.takeInt(u16, .little) != state.version) return error.UnsupportedVersion;
+        if (try r.takeInt(u32, .little) != self.bus.cart.romCrc()) return error.WrongRom;
+
+        const next = try gpa.create(GameBoy);
+        defer gpa.destroy(next);
+        next.* = self.*;
+        try next.cpu.deserialize(&r);
+        try next.bus.deserialize(&r);
+        if (r.bufferedLen() != 0) return error.InvalidState; // octets en trop
+        self.* = next.*;
+    }
+};
+
+pub const LoadStateError = state.ReadError || std.mem.Allocator.Error || error{
+    /// Le fichier ne commence pas par "ZGBS".
+    NotAState,
+    /// Écrit par une autre version du format.
+    UnsupportedVersion,
+    /// Écrit pour une autre ROM.
+    WrongRom,
 };
 
 /// ROM ONLY de 32 Kio : `program` en 0x0100, le reste à 0 (NOP).
@@ -140,6 +186,100 @@ test "STOP remet DIV à 0" {
     _ = try gameboy.step();
     try std.testing.expect(gameboy.cpu.stopped);
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.read(0xFF04));
+}
+
+/// État sérialisé, dans un tableau alloué avec `testing.allocator`.
+fn saveToSlice(gameboy: *const GameBoy) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try gameboy.saveState(&out.writer);
+    return out.toOwnedSlice();
+}
+
+test "save state : recharger puis rejouer redonne exactement le même état" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    // LD HL,0xC000 ; boucle : INC A ; LD (HL+),A ; JR boucle.
+    // Écrit partout (WRAM, puis E/S, VRAM...) : de quoi remuer la machine.
+    const cart = try testRom(&buf, &.{ 0x21, 0x00, 0xC0, 0x3C, 0x22, 0x18, 0xFC });
+    var gameboy = GameBoy.init(cart);
+    gameboy.bus.write(0xFF07, 0x05); // timer actif
+    for (0..5000) |_| _ = try gameboy.step();
+
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+    for (0..20000) |_| _ = try gameboy.step();
+    const after_run = try saveToSlice(&gameboy);
+    defer allocator.free(after_run);
+
+    try gameboy.loadState(allocator, saved);
+    const reloaded = try saveToSlice(&gameboy);
+    defer allocator.free(reloaded);
+    try std.testing.expectEqualSlices(u8, saved, reloaded);
+
+    for (0..20000) |_| _ = try gameboy.step();
+    const replayed = try saveToSlice(&gameboy);
+    defer allocator.free(replayed);
+    try std.testing.expectEqualSlices(u8, after_run, replayed);
+}
+
+test "save state : RAM et registres d'une cartouche MBC1" {
+    const allocator = std.testing.allocator;
+    var buf: [64 * 1024]u8 = undefined;
+    @memset(&buf, 0);
+    buf[0x0147] = 0x03; // MBC1+RAM+BATTERY
+    buf[0x0148] = 0x01; // 64 Kio
+    buf[0x0149] = 0x03; // 32 Kio de RAM
+    buf[0x014D] = cartridge.computeChecksum(&buf);
+    var gameboy = GameBoy.init(try Cartridge.init(&buf));
+    gameboy.bus.write(0x0000, 0x0A); // RAM activée
+    gameboy.bus.write(0x4000, 0x02); // banque RAM 2 (mode 1)
+    gameboy.bus.write(0x6000, 0x01);
+    gameboy.bus.write(0xA123, 0x42);
+
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+    gameboy.bus.write(0xA123, 0x00);
+    gameboy.bus.write(0x4000, 0x00);
+    gameboy.bus.write(0x0000, 0x00); // RAM désactivée
+
+    try gameboy.loadState(allocator, saved);
+    try std.testing.expectEqual(@as(u8, 0x42), gameboy.bus.read(0xA123));
+    try std.testing.expectEqual(@as(u8, 0x42), gameboy.bus.cart.ram()[2 * 0x2000 + 0x123]);
+}
+
+test "save state : fichier refusé, machine intacte" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x3C, 0x18, 0xFD })); // INC A en boucle
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+    for (0..100) |_| _ = try gameboy.step();
+    const before = try saveToSlice(&gameboy);
+    defer allocator.free(before);
+
+    try std.testing.expectError(error.NotAState, gameboy.loadState(allocator, "pas un état"));
+    try std.testing.expectError(error.NotAState, gameboy.loadState(allocator, ""));
+    // Tronqué au milieu du bus.
+    try std.testing.expectError(error.EndOfStream, gameboy.loadState(allocator, saved[0 .. saved.len / 2]));
+    // Un octet de trop.
+    const longer = try std.mem.concat(allocator, u8, &.{ saved, &.{0} });
+    defer allocator.free(longer);
+    try std.testing.expectError(error.InvalidState, gameboy.loadState(allocator, longer));
+    // Une autre version du format.
+    const old = try allocator.dupe(u8, saved);
+    defer allocator.free(old);
+    old[4] +%= 1;
+    try std.testing.expectError(error.UnsupportedVersion, gameboy.loadState(allocator, old));
+
+    const after = try saveToSlice(&gameboy);
+    defer allocator.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+
+    // Une autre ROM (un octet de programme différent) : refusé aussi.
+    var other_buf: [32 * 1024]u8 = undefined;
+    var other = GameBoy.init(try testRom(&other_buf, &.{ 0x04, 0x18, 0xFD })); // INC B
+    try std.testing.expectError(error.WrongRom, other.loadState(allocator, saved));
 }
 
 test {

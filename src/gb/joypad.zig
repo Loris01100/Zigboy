@@ -14,6 +14,7 @@
 //! de traduire le clavier ou la manette en appels à `setButton`.
 
 const std = @import("std");
+const state = @import("state.zig");
 
 /// Une touche de la Game Boy.
 pub const Button = enum { right, left, up, down, a, b, select, start };
@@ -39,6 +40,16 @@ pub const Joypad = struct {
     /// Bits 5-4 de P1 tels qu'écrits par le jeu (0 = groupe sélectionné).
     /// Au démarrage, la boot ROM laisse les deux groupes sélectionnés.
     selection: u2 = 0b00,
+
+    /// Seule la sélection est sauvegardée : les touches appuyées sont
+    /// celles du clavier au moment du chargement, pas celles d'alors.
+    pub fn serialize(self: *const Joypad, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.writeFields(w, self, &.{"pressed"});
+    }
+
+    pub fn deserialize(self: *Joypad, r: *std.Io.Reader) state.ReadError!void {
+        try state.readFields(r, self, &.{"pressed"});
+    }
 
     /// Appuie sur une touche ou la relâche. Renvoie true si une ligne
     /// P10-P13 vient de passer de 1 à 0 (front descendant) : le bus doit

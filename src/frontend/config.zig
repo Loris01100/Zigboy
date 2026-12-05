@@ -54,6 +54,8 @@ pub const Config = struct {
         .volume_up = "=",
         .palette = "F1",
         .fullscreen = "F11",
+        .save_state = "F5",
+        .load_state = "F9",
     }),
 };
 
@@ -73,6 +75,8 @@ pub const key_options: std.EnumArray(Action, []const u8) = .init(.{
     .volume_up = "volume_plus",
     .palette = "palette",
     .fullscreen = "plein_ecran",
+    .save_state = "sauver_etat",
+    .load_state = "charger_etat",
 });
 
 /// Écrit `config` au format de zigboy.ini, chaque option précédée d'un

@@ -12,6 +12,7 @@
 //!   0xFFFF          IE (interrupt enable)
 
 const std = @import("std");
+const state = @import("state.zig");
 const cartridge = @import("cartridge.zig");
 const Cartridge = cartridge.Cartridge;
 const Timer = @import("timer.zig").Timer;
@@ -70,6 +71,35 @@ pub const Bus = struct {
 
     pub fn init(cart: Cartridge) Bus {
         return .{ .cart = cart };
+    }
+
+    // --- Sauvegarde d'état (voir state.zig) ----------------------------
+
+    /// Mémoire et registres du bus, puis chaque périphérique. Le port
+    /// série (`serial`), `doctor_mode` et le compteur de diagnostic ne
+    /// sont pas l'état de la machine : non sauvegardés.
+    pub fn serialize(self: *const Bus, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(&self.wram);
+        try w.writeAll(&self.hram);
+        try w.writeAll(&.{ self.ie, self.if_, self.sb, self.sc });
+        try self.cart.serialize(w);
+        try self.joypad.serialize(w);
+        try self.timer.serialize(w);
+        try self.ppu.serialize(w);
+        try self.apu.serialize(w);
+    }
+
+    pub fn deserialize(self: *Bus, r: *std.Io.Reader) state.ReadError!void {
+        try r.readSliceAll(&self.wram);
+        try r.readSliceAll(&self.hram);
+        var regs: [4]u8 = undefined;
+        try r.readSliceAll(&regs);
+        self.ie, self.if_, self.sb, self.sc = regs;
+        try self.cart.deserialize(r);
+        try self.joypad.deserialize(r);
+        try self.timer.deserialize(r);
+        try self.ppu.deserialize(r);
+        try self.apu.deserialize(r);
     }
 
     pub fn read(self: *Bus, addr: u16) u8 {

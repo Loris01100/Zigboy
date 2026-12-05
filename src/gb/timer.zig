@@ -19,6 +19,7 @@
 //! pendant que ce bit vaut 1, fait tomber le signal et donne un tick.
 
 const std = @import("std");
+const state = @import("state.zig");
 
 pub const Timer = struct {
     /// Compteur interne. DIV = octet haut.
@@ -29,6 +30,14 @@ pub const Timer = struct {
     tma: u8 = 0,
     /// TAC (0xFF07) : bit 2 = actif, bits 1-0 = fréquence. 3 bits utiles.
     tac: u3 = 0,
+
+    pub fn serialize(self: *const Timer, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.write(w, self);
+    }
+
+    pub fn deserialize(self: *Timer, r: *std.Io.Reader) state.ReadError!void {
+        try state.read(r, self);
+    }
 
     /// Fait avancer le timer de `m_cycles` M-cycles.
     /// Renvoie `true` si TIMA a débordé : il faut demander l'interruption Timer.

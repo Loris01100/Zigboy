@@ -21,9 +21,18 @@ pub const delay_ns: u64 = 2 * std.time.ns_per_s;
 /// Chemin du .sav : celui de la ROM, extension remplacée par `.sav`
 /// (roms/pokemon.gb → roms/pokemon.sav). Sans extension, `.sav` est ajouté.
 pub fn savePath(allocator: std.mem.Allocator, rom_path: []const u8) ![]u8 {
-    const ext = std.fs.path.extension(rom_path);
-    const stem = rom_path[0 .. rom_path.len - ext.len];
-    return std.mem.concat(allocator, u8, &.{ stem, ".sav" });
+    return withExtension(allocator, rom_path, ".sav");
+}
+
+/// Chemin de la sauvegarde d'état : comme `savePath`, avec `.state`.
+pub fn statePath(allocator: std.mem.Allocator, rom_path: []const u8) ![]u8 {
+    return withExtension(allocator, rom_path, ".state");
+}
+
+fn withExtension(allocator: std.mem.Allocator, rom_path: []const u8, ext: []const u8) ![]u8 {
+    const old = std.fs.path.extension(rom_path);
+    const stem = rom_path[0 .. rom_path.len - old.len];
+    return std.mem.concat(allocator, u8, &.{ stem, ext });
 }
 
 pub const LoadError = error{SaveSizeMismatch} || std.Io.Dir.ReadFileAllocError;
@@ -129,6 +138,9 @@ test "savePath remplace l'extension" {
         defer a.free(got);
         try testing.expectEqualStrings(case[1], got);
     }
+    const state = try statePath(a, "roms/pokemon.gb");
+    defer a.free(state);
+    try testing.expectEqualStrings("roms/pokemon.state", state);
 }
 
 test "AutoSave attend 2 s après la dernière écriture dans la RAM" {

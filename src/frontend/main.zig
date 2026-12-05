@@ -18,6 +18,9 @@
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
 //! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
 //!
+//! Sauvegarde d'état : F5 fige toute la machine dans <rom>.state, F9 la
+//! recharge (réglables, aussi dans le menu Jeu).
+//!
 //! Son : après chaque image, les échantillons produits par l'APU sont
 //! poussés dans un flux audio SDL à 48 kHz (audio.zig). Sans périphérique
 //! audio, le jeu tourne muet.
@@ -48,6 +51,7 @@ comptime {
         .{ k.tab, c.SDLK_TAB },          .{ k.m, c.SDLK_M },
         .{ k.minus, c.SDLK_MINUS },      .{ k.equals, c.SDLK_EQUALS },
         .{ k.f1, c.SDLK_F1 },            .{ k.f11, c.SDLK_F11 },
+        .{ k.f5, c.SDLK_F5 },            .{ k.f9, c.SDLK_F9 },
     }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
     if (menu.font_size != c.SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE) @compileError("menu.zig : taille de police différente de SDL");
 }
@@ -113,7 +117,14 @@ pub fn main(init: std.process.Init) !void {
     // de la fenêtre ou erreur.
     defer if (saver) |*s| if (s.auto.pending(s.cart)) s.write();
 
-    try run(gameboy, header.title, if (saver) |*s| s else null, options, init.io, arena);
+    const states: States = .{
+        .io = init.io,
+        .gpa = init.gpa,
+        .path = try save.statePath(arena, path),
+        .gameboy = gameboy,
+    };
+
+    try run(gameboy, header.title, if (saver) |*s| s else null, states, options, init.io, arena);
 }
 
 /// Lit zigboy.ini, ou le crée avec les valeurs par défaut. Un fichier
@@ -187,6 +198,52 @@ const Saver = struct {
     }
 };
 
+/// Taille maximale d'un fichier d'état : l'état pèse ~40 Kio, plus la RAM
+/// de la cartouche (128 Kio au plus).
+const max_state_size = 1024 * 1024;
+
+/// Sauvegarde d'état : un seul emplacement, <rom>.state, à côté de la ROM.
+const States = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    gameboy: *gb.GameBoy,
+
+    /// Écrit l'état (de façon atomique, comme le .sav). Renvoie le
+    /// message à afficher.
+    fn store(self: *const States) []const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        defer out.deinit();
+        self.gameboy.saveState(&out.writer) catch return "etat non sauve : memoire pleine";
+        save.write(self.io, std.Io.Dir.cwd(), self.path, out.written()) catch |err| {
+            std.debug.print("impossible d'écrire {s} : {s}\n", .{ self.path, @errorName(err) });
+            return "etat non sauve";
+        };
+        std.debug.print("État sauvegardé : {s}\n", .{self.path});
+        return "etat sauve";
+    }
+
+    /// Recharge l'état. En cas d'échec, la partie continue telle quelle.
+    fn restore(self: *const States) []const u8 {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.gpa, .limited(max_state_size)) catch |err| {
+            if (err == error.FileNotFound) return "aucun etat sauve";
+            std.debug.print("impossible de lire {s} : {s}\n", .{ self.path, @errorName(err) });
+            return "etat illisible";
+        };
+        defer self.gpa.free(bytes);
+        self.gameboy.loadState(self.gpa, bytes) catch |err| {
+            std.debug.print("{s} refusé : {s}\n", .{ self.path, @errorName(err) });
+            return switch (err) {
+                error.WrongRom => "etat d'une autre ROM",
+                error.UnsupportedVersion => "etat d'une autre version",
+                else => "etat invalide",
+            };
+        };
+        std.debug.print("État chargé : {s}\n", .{self.path});
+        return "etat charge";
+    }
+};
+
 /// Les options en cours, modifiables depuis le bandeau ou les raccourcis,
 /// et ce qui en découle (touches, couleurs, volume, fenêtre).
 const Live = struct {
@@ -197,18 +254,37 @@ const Live = struct {
     options: config.Config,
     keys: keymap.Keymap,
     colors: palette.Colors,
+    states: States,
     /// Jusqu'à quand (SDL_GetTicksNS) le titre affiche le volume, après
     /// un changement.
     volume_shown_until: u64 = 0,
+    /// Message affiché dans le titre (sauvegarde d'état) jusqu'à
+    /// `notice_until`.
+    notice: []const u8 = "",
+    notice_until: u64 = 0,
     /// Le titre est à refaire tout de suite, sans attendre la seconde.
     title_dirty: bool = false,
 
     /// Exécute une commande du bandeau ou d'un raccourci. Renvoie true
     /// pour quitter.
     fn execute(self: *Live, command: menu.Command) bool {
-        if (command == .quit) return true;
+        switch (command) {
+            .quit => return true,
+            .save_state => return self.notify(self.states.store()),
+            .load_state => return self.notify(self.states.restore()),
+            else => {},
+        }
         const before = self.options;
         if (menu.apply(command, &self.options)) self.changed(before);
+        return false;
+    }
+
+    /// Affiche `text` dans le titre pendant quelques secondes. Renvoie
+    /// false (ne quitte pas), pour `execute`.
+    fn notify(self: *Live, text: []const u8) bool {
+        self.notice = text;
+        self.notice_until = c.SDL_GetTicksNS() + notice_shown_ns;
+        self.title_dirty = true;
         return false;
     }
 
@@ -248,6 +324,7 @@ fn run(
     gameboy: *gb.GameBoy,
     title: []const u8,
     saver: ?*Saver,
+    states: States,
     options: config.Config,
     io: std.Io,
     arena: std.mem.Allocator,
@@ -295,6 +372,7 @@ fn run(
         .options = options,
         .keys = resolveKeys(&options),
         .colors = options.palette.colors(options.custom),
+        .states = states,
     };
     var ui: menu.Ui = .{};
 
@@ -377,6 +455,12 @@ fn run(
                         .fullscreen => if (down) {
                             _ = live.execute(.fullscreen);
                         },
+                        .save_state => if (down) {
+                            _ = live.execute(.save_state);
+                        },
+                        .load_state => if (down) {
+                            _ = live.execute(.load_state);
+                        },
                         else => unreachable, // les boutons, traités plus haut
                     }
                 },
@@ -426,9 +510,14 @@ fn run(
             fps_frames = 0;
             live.title_dirty = true;
         }
+        // Le message expiré disparaît sans attendre la seconde suivante.
+        if (live.notice.len > 0 and now >= live.notice_until) {
+            live.notice = "";
+            live.title_dirty = true;
+        }
         if (live.title_dirty) {
             live.title_dirty = false;
-            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, running, turbo);
+            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, live.notice, running, turbo);
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
@@ -441,10 +530,12 @@ fn run(
 
 /// Combien de temps le titre affiche le volume après un changement.
 const volume_shown_ns = 2 * ns_per_s;
+/// Combien de temps le titre affiche un message (sauvegarde d'état).
+const notice_shown_ns = 2 * ns_per_s;
 
-/// Titre de la fenêtre : le jeu, les FPS, puis l'état du son, l'accéléré
-/// et la pause.
-fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, running: bool, turbo: bool) void {
+/// Titre de la fenêtre : le jeu, les FPS, puis l'état du son, le message
+/// en cours, l'accéléré et la pause.
+fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, notice: []const u8, running: bool, turbo: bool) void {
     var volume_buf: [24]u8 = undefined;
     const sound = if (options.muted)
         " - muet"
@@ -453,10 +544,12 @@ fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const 
     else
         "";
     var buf: [160]u8 = undefined;
-    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}{s}", .{
+    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}{s}{s}{s}", .{
         title,
         fps,
         sound,
+        if (notice.len > 0) " - " else "",
+        notice,
         if (turbo) " - turbo" else "",
         if (running) "" else " - pause",
     }, 0) catch return;

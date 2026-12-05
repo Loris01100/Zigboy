@@ -209,6 +209,9 @@ pub const Command = union(enum) {
     palette: Palette,
     /// Attendre une touche pour cette action.
     rebind: Action,
+    /// Sauvegarde d'état : écrire <rom>.state, ou le recharger.
+    save_state,
+    load_state,
 };
 
 /// La case devant une entrée : à cocher, ou un choix parmi plusieurs.
@@ -265,7 +268,7 @@ pub const Item = struct {
 };
 
 /// Le plus long menu (Touches).
-pub const max_items = 14;
+pub const max_items = 16;
 
 /// Libellé de chaque action dans le menu Touches.
 pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
@@ -283,6 +286,8 @@ pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
     .volume_up = "Volume +",
     .palette = "Palette suivante",
     .fullscreen = "Plein ecran",
+    .save_state = "Sauver l'etat",
+    .load_state = "Charger l'etat",
 });
 
 const scales = [_]u8{ 1, 2, 3, 4, 5, 6 };
@@ -346,6 +351,8 @@ pub const Ui = struct {
         switch (menu) {
             .jeu => {
                 add(buf, &n, .{ .mark = check(self.paused), .label = "Pause", .command = .pause });
+                add(buf, &n, (Item{ .label = "Sauver l'etat", .command = .save_state }).withDetail("{s}", .{keys.get(.save_state)}));
+                add(buf, &n, (Item{ .label = "Charger l'etat", .command = .load_state }).withDetail("{s}", .{keys.get(.load_state)}));
                 add(buf, &n, (Item{ .label = "Quitter", .command = .quit }).withDetail("Echap", .{}));
             },
             .son => {
@@ -475,7 +482,7 @@ pub fn apply(command: Command, config: *Config) bool {
         .turbo => |s| config.turbo = s,
         .turbo_hold => |hold| config.turbo_hold = hold,
         .palette => |p| config.palette = p,
-        .quit, .pause, .turbo_toggle, .rebind => {},
+        .quit, .pause, .turbo_toggle, .rebind, .save_state, .load_state => {},
     }
     return config.volume != before.volume or config.muted != before.muted or
         config.fullscreen != before.fullscreen or config.scale != before.scale or

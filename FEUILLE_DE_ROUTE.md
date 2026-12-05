@@ -245,7 +245,7 @@ Aucune n'est nécessaire à l'objectif ; choisis selon ce qui t'amuse.
 - **Son (APU)** : quatre canaux (deux carrés, une onde, un bruit), mixés et envoyés au frontend. Gros morceau, très gratifiant
 - **Précision** : passer les tests acceptance de mooneye demande un CPU découpé en M-cycles et un PPU plus fin. C'est un changement d'architecture, pas un correctif
 - **WebAssembly** : compiler le cœur pour `wasm32-freestanding` et l'afficher dans un `<canvas>`. Le cœur séparé du frontend depuis la phase 0 rend ça simple
-- **Save states** : sérialiser tout l'état de la machine en un fichier
+- **Save states** : sérialiser tout l'état de la machine en un fichier — fait : F5 sauve dans `<rom>.state`, F9 recharge (`src/gb/state.zig`)
 - **Game Boy Color** : double vitesse, banques de VRAM et de WRAM, palettes couleur
 
 ## Pièges connus et références

@@ -37,12 +37,16 @@ pub const Action = enum {
     palette,
     /// Bascule entre fenêtre et plein écran.
     fullscreen,
+    /// Sauvegarde d'état : fige toute la machine dans <rom>.state.
+    save_state,
+    /// Recharge l'état de <rom>.state.
+    load_state,
 
     /// Le bouton du Game Boy, si l'action en est un.
     pub fn button(self: Action) ?Button {
         return switch (self) {
             inline .right, .left, .up, .down, .a, .b, .select, .start => |b| @field(Button, @tagName(b)),
-            .turbo, .mute, .volume_down, .volume_up, .palette, .fullscreen => null,
+            .turbo, .mute, .volume_down, .volume_up, .palette, .fullscreen, .save_state, .load_state => null,
         };
     }
 
@@ -67,6 +71,8 @@ pub const keys = struct {
     pub const backspace: Keycode = 0x08;
     pub const tab: Keycode = 0x09;
     pub const f1: Keycode = 0x4000003A;
+    pub const f5: Keycode = 0x4000003E;
+    pub const f9: Keycode = 0x40000042;
     pub const f11: Keycode = 0x40000044;
 };
 
@@ -86,6 +92,8 @@ pub const Keymap = struct {
         .volume_up = keys.equals,
         .palette = keys.f1,
         .fullscreen = keys.f11,
+        .save_state = keys.f5,
+        .load_state = keys.f9,
     }),
 
     /// L'action d'une touche, ou null si la touche ne sert à rien. Si
@@ -122,6 +130,8 @@ test "Keymap par défaut : flèches → croix, X/Z → A/B, Entrée/Retour arri�
     try std.testing.expectEqual(Action.volume_up, map.action(keys.equals));
     try std.testing.expectEqual(Action.palette, map.action(keys.f1));
     try std.testing.expectEqual(Action.fullscreen, map.action(keys.f11));
+    try std.testing.expectEqual(Action.save_state, map.action(keys.f5));
+    try std.testing.expectEqual(Action.load_state, map.action(keys.f9));
 }
 
 test "Action.repeats : seul le volume défile quand on maintient" {

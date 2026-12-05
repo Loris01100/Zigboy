@@ -18,6 +18,7 @@
 //! une mémoire plate de 64 Kio. Zig compile une version par type.
 
 const std = @import("std");
+const state = @import("state.zig");
 
 pub const Error = error{
     /// Opcode pas encore implémenté.
@@ -76,6 +77,19 @@ pub const Cpu = struct {
             .halt_bug = false,
             .stopped = false,
         };
+    }
+
+    // --- Sauvegarde d'état (voir state.zig) ----------------------------
+
+    /// Tous les registres et drapeaux d'état, dans l'ordre des champs.
+    pub fn serialize(self: *const Cpu, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.write(w, self);
+    }
+
+    pub fn deserialize(self: *Cpu, r: *std.Io.Reader) state.ReadError!void {
+        try state.read(r, self);
+        // Les 4 bits bas de F n'existent pas : toujours 0.
+        self.f._unused = 0;
     }
 
     // --- Paires de registres -------------------------------------------

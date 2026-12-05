@@ -62,4 +62,4 @@ Le cœur (`src/gb/`) ne dépend d'aucune bibliothèque graphique. Il se teste do
 
 ## ROMs
 
-Aucune ROM commerciale n'est versionnée : `roms/` et les sauvegardes `*.sav` sont dans le `.gitignore`. Les ROMs de test (Blargg, mooneye, dmg-acid2…) iront dans `test-roms/`. Elles seront téléchargées par un script, pas committées.
+Aucune ROM commerciale n'est versionnée : `roms/`, les sauvegardes `*.sav` et les sauvegardes d'état `*.state` sont dans le `.gitignore`. Les ROMs de test (Blargg, mooneye, dmg-acid2…) iront dans `test-roms/`. Elles seront téléchargées par un script, pas committées.
