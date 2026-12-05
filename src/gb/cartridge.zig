@@ -104,10 +104,93 @@ pub const RomOnly = struct {
     }
 };
 
+/// Taille d'une banque de ROM : la fenêtre 0x4000..0x7FFF.
+const rom_bank_size = 0x4000;
+/// Taille d'une banque de RAM externe : la fenêtre 0xA000..0xBFFF.
+const ram_bank_size = 0x2000;
+
+/// MBC1 : jusqu'à 2 Mio de ROM (128 banques) et 32 Kio de RAM (4 banques).
+///
+/// Écritures dans la zone ROM = registres du contrôleur :
+///   0x0000..0x1FFF  RAM activée si l'octet de poids faible vaut 0xA
+///   0x2000..0x3FFF  bank1 : 5 bits bas du numéro de banque ROM (0 → 1)
+///   0x4000..0x5FFF  bank2 : 2 bits, bits 5-6 de la banque ROM ou banque RAM
+///   0x6000..0x7FFF  mode : 0 = bank2 ne sert qu'en 0x4000..0x7FFF,
+///                   1 = bank2 s'applique aussi à 0x0000..0x3FFF et à la RAM
+pub const Mbc1 = struct {
+    pub const max_ram_size = 4 * ram_bank_size;
+
+    rom: []const u8,
+    /// Taille utile de `ram` (0 si la cartouche n'a pas de RAM).
+    ram_size: usize,
+    ram: [max_ram_size]u8 = @splat(0),
+    ram_enabled: bool = false,
+    bank1: u5 = 1,
+    bank2: u2 = 0,
+    mode: u1 = 0,
+
+    pub fn init(rom: []const u8, ram_size: usize) Mbc1 {
+        return .{ .rom = rom, .ram_size = @min(ram_size, max_ram_size) };
+    }
+
+    pub fn read(self: *const Mbc1, addr: u16) u8 {
+        return switch (addr) {
+            0x0000...0x3FFF => self.readRom(self.lowBank(), addr),
+            0x4000...0x7FFF => self.readRom(self.highBank(), addr - 0x4000),
+            0xA000...0xBFFF => if (self.ramIndex(addr)) |i| self.ram[i] else 0xFF,
+            else => 0xFF,
+        };
+    }
+
+    pub fn write(self: *Mbc1, addr: u16, value: u8) void {
+        switch (addr) {
+            0x0000...0x1FFF => self.ram_enabled = (value & 0x0F) == 0x0A,
+            0x2000...0x3FFF => {
+                // Règle « 0 devient 1 » : elle ne regarde que ces 5 bits,
+                // d'où les banques 0x20, 0x40, 0x60 inaccessibles en 0x4000.
+                const bank: u5 = @truncate(value);
+                self.bank1 = if (bank == 0) 1 else bank;
+            },
+            0x4000...0x5FFF => self.bank2 = @truncate(value),
+            0x6000...0x7FFF => self.mode = @truncate(value),
+            0xA000...0xBFFF => if (self.ramIndex(addr)) |i| {
+                self.ram[i] = value;
+            },
+            else => {},
+        }
+    }
+
+    /// Banque vue en 0x0000..0x3FFF.
+    fn lowBank(self: *const Mbc1) usize {
+        return if (self.mode == 0) 0 else @as(usize, self.bank2) << 5;
+    }
+
+    /// Banque vue en 0x4000..0x7FFF.
+    fn highBank(self: *const Mbc1) usize {
+        return (@as(usize, self.bank2) << 5) | self.bank1;
+    }
+
+    fn readRom(self: *const Mbc1, bank: usize, offset: u16) u8 {
+        // Une ROM de n banques ne câble que log2(n) lignes d'adresse : les
+        // bits de poids fort du numéro de banque sont simplement ignorés.
+        const bank_count = std.math.ceilPowerOfTwoAssert(usize, @max(1, self.rom.len / rom_bank_size));
+        const index = (bank & (bank_count - 1)) * rom_bank_size + offset;
+        // Garde-fou pour un fichier dont la taille n'est pas une puissance de 2.
+        return if (index < self.rom.len) self.rom[index] else 0xFF;
+    }
+
+    /// Indice dans `ram` pour une adresse 0xA000..0xBFFF, ou null si la
+    /// RAM est désactivée ou absente (lecture 0xFF, écriture ignorée).
+    fn ramIndex(self: *const Mbc1, addr: u16) ?usize {
+        if (!self.ram_enabled or self.ram_size == 0) return null;
+        const bank: usize = if (self.mode == 1) self.bank2 else 0;
+        return (bank * ram_bank_size + (addr - 0xA000)) % self.ram_size;
+    }
+};
+
 pub const Cartridge = union(enum) {
     rom_only: RomOnly,
-    /// Pas encore implémenté : `init` renvoie `error.UnsupportedCartridge`.
-    mbc1: void,
+    mbc1: Mbc1,
     /// Pas encore implémenté : `init` renvoie `error.UnsupportedCartridge`.
     mbc3: void,
 
@@ -116,33 +199,38 @@ pub const Cartridge = union(enum) {
         const h = try Header.parse(rom);
         return switch (h.cartridge_type) {
             0x00 => .{ .rom_only = .{ .rom = rom } },
+            0x01 => .{ .mbc1 = .init(rom, 0) },
+            0x02, 0x03 => .{ .mbc1 = .init(rom, h.ram_size) },
             else => error.UnsupportedCartridge,
         };
     }
 
-    pub fn header(self: Cartridge) Header {
+    pub fn header(self: *const Cartridge) Header {
         // `init` a déjà validé l'en-tête.
         return Header.parse(self.romBytes()) catch unreachable;
     }
 
-    pub fn read(self: Cartridge, addr: u16) u8 {
-        return switch (self) {
+    pub fn read(self: *const Cartridge, addr: u16) u8 {
+        return switch (self.*) {
             .rom_only => |c| c.read(addr),
-            .mbc1, .mbc3 => unreachable,
+            .mbc1 => |*c| c.read(addr),
+            .mbc3 => unreachable,
         };
     }
 
     pub fn write(self: *Cartridge, addr: u16, value: u8) void {
         switch (self.*) {
             .rom_only => |*c| c.write(addr, value),
-            .mbc1, .mbc3 => unreachable,
+            .mbc1 => |*c| c.write(addr, value),
+            .mbc3 => unreachable,
         }
     }
 
-    fn romBytes(self: Cartridge) []const u8 {
-        return switch (self) {
+    fn romBytes(self: *const Cartridge) []const u8 {
+        return switch (self.*) {
             .rom_only => |c| c.rom,
-            .mbc1, .mbc3 => unreachable,
+            .mbc1 => |*c| c.rom,
+            .mbc3 => unreachable,
         };
     }
 };
@@ -201,9 +289,8 @@ test "type inconnu : UnsupportedCartridge" {
     try std.testing.expectError(error.UnsupportedCartridge, Cartridge.init(rom));
 }
 
-test "MBC1 et MBC3 : pas encore gérés" {
+test "MBC3 : pas encore géré" {
     var buf: [32 * 1024]u8 = undefined;
-    try std.testing.expectError(error.UnsupportedCartridge, Cartridge.init(fakeRom(&buf, "A", 0x01)));
     try std.testing.expectError(error.UnsupportedCartridge, Cartridge.init(fakeRom(&buf, "A", 0x13)));
 }
 
@@ -218,4 +305,197 @@ test "ROM ONLY : lecture et écriture ignorée" {
     cart.write(0x0100, 0x99);
     try std.testing.expectEqual(@as(u8, 0x42), cart.read(0x0100));
     try std.testing.expectEqualStrings("TETRIS", cart.header().title);
+}
+
+/// Fausse ROM de `bank_count` banques (puissance de 2, >= 2) : chaque
+/// banque porte son numéro dans son premier et son dernier octet.
+fn fakeBankedRom(allocator: std.mem.Allocator, bank_count: usize, cartridge_type: u8, ram_code: u8) ![]u8 {
+    const rom = try allocator.alloc(u8, bank_count * rom_bank_size);
+    @memset(rom, 0);
+    for (0..bank_count) |bank| {
+        rom[bank * rom_bank_size] = @intCast(bank);
+        rom[bank * rom_bank_size + rom_bank_size - 1] = @intCast(bank);
+    }
+    @memcpy(rom[title_start..][0..4], "MBC1");
+    rom[type_addr] = cartridge_type;
+    rom[rom_size_addr] = std.math.log2_int(usize, bank_count / 2);
+    rom[ram_size_addr] = ram_code;
+    rom[checksum_addr] = computeChecksum(rom);
+    return rom;
+}
+
+test "MBC1 : types 0x01, 0x02 et 0x03 reconnus" {
+    const allocator = std.testing.allocator;
+    for ([_]u8{ 0x01, 0x02, 0x03 }) |cartridge_type| {
+        const rom = try fakeBankedRom(allocator, 4, cartridge_type, 0x02);
+        defer allocator.free(rom);
+        const cart = try Cartridge.init(rom);
+        try std.testing.expect(cart == .mbc1);
+        try std.testing.expectEqual(@as(usize, 4 * rom_bank_size), cart.header().rom_size);
+        // Le type 0x01 n'a pas de RAM, même si l'en-tête en annonce.
+        const expected_ram: usize = if (cartridge_type == 0x01) 0 else 8 * 1024;
+        try std.testing.expectEqual(expected_ram, cart.mbc1.ram_size);
+    }
+}
+
+test "MBC1 : banques par défaut 0 et 1" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 8, 0x01, 0x00);
+    defer allocator.free(rom);
+    const cart = try Cartridge.init(rom);
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x3FFF));
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x7FFF));
+}
+
+test "MBC1 : changement de banque et règle 0 devient 1" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 32, 0x01, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    cart.write(0x2000, 5);
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x7FFF));
+    // Toute la plage 0x2000..0x3FFF sélectionne bank1.
+    cart.write(0x3FFF, 0x1F);
+    try std.testing.expectEqual(@as(u8, 0x1F), cart.read(0x4000));
+    // Seuls les 5 bits bas comptent : 0xE3 → 3.
+    cart.write(0x2000, 0xE3);
+    try std.testing.expectEqual(@as(u8, 3), cart.read(0x4000));
+    // 0 devient 1.
+    cart.write(0x2000, 0);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    // 0x20 : les 5 bits bas valent 0, donc 1 aussi.
+    cart.write(0x2000, 0x20);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    // La banque 0 ne bouge pas.
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+}
+
+test "MBC1 : bank2 et banques 0x20, 0x40, 0x60" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 128, 0x01, 0x00); // 2 Mio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    cart.write(0x2000, 0x05);
+    cart.write(0x4000, 2);
+    try std.testing.expectEqual(@as(u8, 0x45), cart.read(0x4000));
+
+    // bank1 = 0 → 1 : on obtient 0x21, 0x41, 0x61, jamais 0x20, 0x40, 0x60.
+    cart.write(0x2000, 0);
+    for ([_]u8{ 0, 1, 2, 3 }) |b2| {
+        cart.write(0x4000, b2);
+        try std.testing.expectEqual((b2 << 5) | 1, cart.read(0x4000));
+    }
+
+    // Mode 0 : 0x0000..0x3FFF reste sur la banque 0.
+    for ([_]u8{ 1, 2, 3 }) |b2| {
+        cart.write(0x4000, b2);
+        try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+    }
+
+    // Mode 1 : 0x0000..0x3FFF montre 0x20, 0x40, 0x60.
+    cart.write(0x6000, 1);
+    for ([_]u8{ 0, 1, 2, 3 }) |b2| {
+        cart.write(0x4000, b2);
+        try std.testing.expectEqual(b2 << 5, cart.read(0x0000));
+        try std.testing.expectEqual(b2 << 5, cart.read(0x3FFF));
+        try std.testing.expectEqual((b2 << 5) | 1, cart.read(0x4000));
+    }
+
+    // Retour au mode 0.
+    cart.write(0x6000, 0);
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+}
+
+test "MBC1 : numéro de banque masqué selon la taille de la ROM" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x01, 0x00); // 64 Kio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    cart.write(0x2000, 5); // 5 & 3 = 1
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    cart.write(0x2000, 0x1F); // 0x1F & 3 = 3
+    try std.testing.expectEqual(@as(u8, 3), cart.read(0x7FFF));
+
+    // bank2 tombe hors des lignes d'adresse : sans effet.
+    cart.write(0x2000, 2);
+    cart.write(0x4000, 3);
+    try std.testing.expectEqual(@as(u8, 2), cart.read(0x4000));
+    cart.write(0x6000, 1);
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+}
+
+test "MBC1 : RAM désactivée par défaut" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x03, 0x03);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    cart.write(0xA000, 0x12); // ignorée
+    cart.write(0x0000, 0x0A);
+    try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
+
+    cart.write(0xA000, 0x12);
+    cart.write(0xBFFF, 0x34);
+    try std.testing.expectEqual(@as(u8, 0x12), cart.read(0xA000));
+    try std.testing.expectEqual(@as(u8, 0x34), cart.read(0xBFFF));
+
+    // Seul l'octet de poids faible compte : 0x1A active, 0x0B désactive.
+    cart.write(0x1FFF, 0x0B);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    cart.write(0xBFFF, 0x99); // ignorée
+    cart.write(0x0000, 0x1A);
+    try std.testing.expectEqual(@as(u8, 0x34), cart.read(0xBFFF));
+}
+
+test "MBC1 : banques de RAM en mode 1 seulement" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x03, 0x03); // 32 Kio de RAM
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+
+    // Mode 1 : bank2 choisit la banque RAM.
+    cart.write(0x6000, 1);
+    for ([_]u8{ 0, 1, 2, 3 }) |b2| {
+        cart.write(0x4000, b2);
+        cart.write(0xA000, 0x10 + b2);
+    }
+    for ([_]u8{ 0, 1, 2, 3 }) |b2| {
+        cart.write(0x4000, b2);
+        try std.testing.expectEqual(0x10 + b2, cart.read(0xA000));
+    }
+
+    // Mode 0 : toujours la banque 0, quel que soit bank2.
+    cart.write(0x6000, 0);
+    cart.write(0x4000, 3);
+    try std.testing.expectEqual(@as(u8, 0x10), cart.read(0xA000));
+}
+
+test "MBC1 : 8 Kio de RAM, bank2 sans effet" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x02, 0x02);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0x6000, 1);
+    cart.write(0xA123, 0x77);
+    cart.write(0x4000, 2);
+    try std.testing.expectEqual(@as(u8, 0x77), cart.read(0xA123));
+}
+
+test "MBC1 sans RAM : 0xFF même activée" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x01, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA000, 0x12);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
 }
