@@ -7,4 +7,5 @@ test {
     _ = @import("save.zig");
     _ = @import("audio.zig");
     _ = @import("config.zig");
+    _ = @import("menu.zig");
 }

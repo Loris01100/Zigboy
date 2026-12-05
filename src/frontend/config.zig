@@ -6,8 +6,9 @@
 //! garde sa valeur par défaut. Une ligne fautive est signalée (numéro et
 //! raison) puis ignorée : le jeu démarre quand même.
 //!
-//! Si le fichier manque, main.zig y écrit `default_text`, qui décrit
-//! chaque option avec sa valeur par défaut.
+//! Si le fichier manque, main.zig le crée avec `write(.{})` : chaque
+//! option, décrite, à sa valeur par défaut. Il le réécrit à chaque
+//! changement fait depuis le bandeau de menus (menu.zig).
 //!
 //! Les noms de touches restent du texte ici : main.zig les convertit en
 //! codes avec SDL (`SDL_GetKeyFromName`), qui seul connaît la disposition
@@ -67,51 +68,56 @@ pub const key_options: std.EnumArray(Action, []const u8) = .init(.{
     .fullscreen = "plein_ecran",
 });
 
-/// Contenu de zigboy.ini quand on le crée : toutes les options, avec
-/// leur valeur par défaut (un test vérifie qu'elles correspondent à
-/// `Config`).
-pub const default_text =
-    \\# Options de Zigboy, lues au lancement.
-    \\# Supprimer ce fichier remet les valeurs par défaut.
-    \\
-    \\[son]
-    \\# Volume, de 0 à 100.
-    \\volume = 100
-    \\# oui : démarrer sans le son (la touche « muet » le rétablit).
-    \\muet = non
-    \\
-    \\[affichage]
-    \\# Taille de la fenêtre : 160 × 144 pixels fois ce facteur (1 à 10).
-    \\echelle = 4
-    \\plein_ecran = non
-    \\# Vitesse de l'accéléré : 0 pour « au plus vite », ou de 2 à 20 (×2 à ×20).
-    \\turbo = 0
-    \\
-    \\[palette]
-    \\# gris, dmg (vert du premier Game Boy), pocket, ou perso.
-    \\nom = gris
-    \\# Les couleurs de perso, de la plus claire à la plus foncée (RRGGBB).
-    \\perso = E0F8D0 88C070 346856 081820
-    \\
-    \\[touches]
-    \\# Noms de touches SDL : X, Z, Return, Backspace, Space, Tab, Up, Down,
-    \\# Left, Right, Left Shift, F1… C'est la lettre inscrite sur la touche
-    \\# qui compte : en AZERTY, Z est la touche marquée Z.
-    \\haut = Up
-    \\bas = Down
-    \\gauche = Left
-    \\droite = Right
-    \\a = X
-    \\b = Z
-    \\start = Return
-    \\select = Backspace
-    \\# Raccourcis de l'émulateur. Maintenir turbo accélère.
-    \\turbo = Tab
-    \\muet = M
-    \\palette = F1
-    \\plein_ecran = F11
-    \\
-;
+/// Écrit `config` au format de zigboy.ini, chaque option précédée d'un
+/// commentaire qui la décrit. Sert à créer le fichier (avec `.{}`) et à
+/// l'enregistrer après un changement fait dans le bandeau de menus.
+pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    const yes_no = struct {
+        fn f(b: bool) []const u8 {
+            return if (b) "oui" else "non";
+        }
+    }.f;
+    try w.print(
+        \\# Options de Zigboy, lues au lancement et réécrites à chaque
+        \\# changement fait depuis le bandeau de menus (les commentaires
+        \\# ajoutés à la main sont alors perdus). Supprimer ce fichier remet
+        \\# les valeurs par défaut.
+        \\
+        \\[son]
+        \\# Volume, de 0 à 100.
+        \\volume = {d}
+        \\# oui : démarrer sans le son (la touche « muet » le rétablit).
+        \\muet = {s}
+        \\
+        \\[affichage]
+        \\# Taille de la fenêtre : 160 × 144 pixels fois ce facteur (1 à 10).
+        \\echelle = {d}
+        \\plein_ecran = {s}
+        \\# Vitesse de l'accéléré : 0 pour « au plus vite », ou de 2 à 20 (×2 à ×20).
+        \\turbo = {d}
+        \\
+        \\[palette]
+        \\# gris, dmg (vert du premier Game Boy), pocket, ou perso.
+        \\nom = {s}
+        \\# Les couleurs de perso, de la plus claire à la plus foncée (RRGGBB).
+        \\perso =
+    , .{ config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, @tagName(config.palette) });
+    for (config.custom) |color| try w.print(" {X:0>2}{X:0>2}{X:0>2}", .{ color[0], color[1], color[2] });
+    try w.writeAll(
+        \\
+        \\
+        \\[touches]
+        \\# Noms de touches SDL : X, Z, Return, Backspace, Space, Tab, Up, Down,
+        \\# Left, Right, Left Shift, F1… C'est la lettre inscrite sur la touche
+        \\# qui compte : en AZERTY, Z est la touche marquée Z.
+        \\
+    );
+    for (config.key_names.values, key_options.values, 0..) |name, option, i| {
+        if (std.EnumArray(Action, []const u8).Indexer.keyForIndex(i) == .turbo)
+            try w.writeAll("# Raccourcis de l'émulateur. Maintenir turbo accélère.\n");
+        try w.print("{s} = {s}\n", .{ option, name });
+    }
+}
 
 pub const Warning = struct {
     /// Numéro de la ligne, à partir de 1.
@@ -251,21 +257,38 @@ fn expectConfigEqual(expected: Config, actual: Config) !void {
     for (expected.key_names.values, actual.key_names.values) |e, a| try testing.expectEqualStrings(e, a);
 }
 
-test "default_text : sans avertissement, et ce sont les valeurs par défaut" {
+fn writeToBuffer(config: *const Config, buf: []u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try write(config, &w);
+    return w.buffered();
+}
+
+test "write : les valeurs par défaut se relisent sans avertissement" {
+    var buf: [4096]u8 = undefined;
     var warnings: Warnings = .{};
-    const config = parse(default_text, &warnings);
+    const config = parse(try writeToBuffer(&.{}, &buf), &warnings);
     try testing.expectEqual(@as(usize, 0), warnings.count);
     try expectConfigEqual(.{}, config);
 }
 
-test "default_text : chaque option y figure" {
-    // Si une option est ajoutée à Config sans être documentée dans
-    // default_text, ce test le rappelle (pour les touches).
-    for (key_options.values) |name| {
-        var buf: [32]u8 = undefined;
-        const needle = try std.fmt.bufPrint(&buf, "\n{s} = ", .{name});
-        try testing.expect(std.mem.indexOf(u8, default_text, needle) != null);
-    }
+test "write : chaque option modifiée se relit à l'identique" {
+    var original: Config = .{
+        .volume = 7,
+        .muted = true,
+        .scale = 9,
+        .fullscreen = true,
+        .turbo = 16,
+        .palette = .pocket,
+        .custom = .{ palette.rgb(0x010203), palette.rgb(0xA0B0C0), palette.rgb(0xFFFFFF), palette.rgb(0) },
+    };
+    original.key_names.set(.a, "Left Shift");
+    original.key_names.set(.fullscreen, "=");
+    original.key_names.set(.mute, "#");
+    var buf: [4096]u8 = undefined;
+    var warnings: Warnings = .{};
+    const config = parse(try writeToBuffer(&original, &buf), &warnings);
+    try testing.expectEqual(@as(usize, 0), warnings.count);
+    try expectConfigEqual(original, config);
 }
 
 test "parse : fichier vide, valeurs par défaut" {

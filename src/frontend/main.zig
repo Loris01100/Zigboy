@@ -2,15 +2,17 @@
 //!
 //! Boucle : on exécute des instructions jusqu'à la fin d'une image
 //! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
-//! une texture agrandie à l'échelle entière, puis on attend l'échéance
-//! de l'image suivante (59,73 Hz, voir pacing.zig). Les FPS mesurés
-//! s'affichent dans le titre de la fenêtre. Tab maintenu accélère.
+//! une texture agrandie à l'échelle entière sous le bandeau de menus,
+//! puis on attend l'échéance de l'image suivante (59,73 Hz, voir
+//! pacing.zig). Les FPS mesurés s'affichent dans le titre de la fenêtre.
+//! Tab maintenu accélère.
 //!
 //! Options : zigboy.ini, dans le dossier courant, lu au lancement et créé
-//! avec les valeurs par défaut s'il manque (config.zig) : volume, échelle,
-//! palette, touches… En jeu, M coupe le son, F1 change de palette, F11
-//! bascule en plein écran (touches réglables) ; ces changements ne sont
-//! pas enregistrés dans le fichier.
+//! avec les valeurs par défaut s'il manque (config.zig). Le bandeau en haut
+//! de la fenêtre (menu.zig : Jeu, Son, Ecran, Palette, Touches) et les
+//! raccourcis (M : son, F1 : palette, F11 : plein écran, réglables) les
+//! changent ; chaque changement réécrit le fichier. Menu ouvert, le jeu
+//! est en pause.
 //!
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
 //! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
@@ -31,6 +33,7 @@ const pacing = @import("pacing.zig");
 const save = @import("save.zig");
 const audio = @import("audio.zig");
 const config = @import("config.zig");
+const menu = @import("menu.zig");
 
 // keymap.zig recopie les codes SDL pour rester testable sans SDL :
 // on vérifie ici qu'ils n'ont pas dérivé.
@@ -44,6 +47,7 @@ comptime {
         .{ k.tab, c.SDLK_TAB },          .{ k.m, c.SDLK_M },
         .{ k.f1, c.SDLK_F1 },            .{ k.f11, c.SDLK_F11 },
     }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
+    if (menu.font_size != c.SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE) @compileError("menu.zig : taille de police différente de SDL");
 }
 
 /// Une image dure 70 224 dots, soit 17 556 M-cycles (~16,74 ms).
@@ -107,20 +111,17 @@ pub fn main(init: std.process.Init) !void {
     // de la fenêtre ou erreur.
     defer if (saver) |*s| if (s.auto.pending(s.cart)) s.write();
 
-    try run(gameboy, header.title, if (saver) |*s| s else null, &options);
+    try run(gameboy, header.title, if (saver) |*s| s else null, options, init.io, arena);
 }
 
 /// Lit zigboy.ini, ou le crée avec les valeurs par défaut. Un fichier
 /// illisible ou des lignes fautives sont signalés sans arrêter le jeu.
 fn loadOptions(io: std.Io, arena: std.mem.Allocator) config.Config {
-    const cwd = std.Io.Dir.cwd();
-    const text = cwd.readFileAlloc(io, config.file_name, arena, .limited(64 * 1024)) catch |err| {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, config.file_name, arena, .limited(64 * 1024)) catch |err| {
         if (err != error.FileNotFound) {
             std.debug.print("impossible de lire {s} ({s}) : options par défaut\n", .{ config.file_name, @errorName(err) });
-        } else if (cwd.writeFile(io, .{ .sub_path = config.file_name, .data = config.default_text })) |_| {
+        } else if (saveOptions(io, &.{})) {
             std.debug.print("Options : {s} (créé, valeurs par défaut)\n", .{config.file_name});
-        } else |write_err| {
-            std.debug.print("impossible de créer {s} ({s}) : options par défaut\n", .{ config.file_name, @errorName(write_err) });
         }
         return .{};
     };
@@ -131,6 +132,22 @@ fn loadOptions(io: std.Io, arena: std.mem.Allocator) config.Config {
         std.debug.print("{s} : {d} autres lignes ignorées\n", .{ config.file_name, warnings.count - warnings.slice().len });
     std.debug.print("Options : {s}\n", .{config.file_name});
     return options;
+}
+
+/// Écrit les options dans zigboy.ini (de façon atomique, comme le .sav).
+/// Un échec est signalé sans arrêter le jeu.
+fn saveOptions(io: std.Io, options: *const config.Config) bool {
+    var buf: [8 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    config.write(options, &w) catch {
+        std.debug.print("{s} non enregistré : noms de touches trop longs\n", .{config.file_name});
+        return false;
+    };
+    save.write(io, std.Io.Dir.cwd(), config.file_name, w.buffered()) catch |err| {
+        std.debug.print("impossible d'écrire {s} : {s}\n", .{ config.file_name, @errorName(err) });
+        return false;
+    };
+    return true;
 }
 
 /// Les codes des touches choisies dans les options. Un nom que SDL ne
@@ -168,7 +185,63 @@ const Saver = struct {
     }
 };
 
-fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const config.Config) !void {
+/// Les options en cours, modifiables depuis le bandeau ou les raccourcis,
+/// et ce qui en découle (touches, couleurs, volume, fenêtre).
+const Live = struct {
+    io: std.Io,
+    arena: std.mem.Allocator,
+    window: *c.SDL_Window,
+    audio_stream: ?*c.SDL_AudioStream,
+    options: config.Config,
+    keys: keymap.Keymap,
+    colors: palette.Colors,
+
+    /// Exécute une commande du bandeau ou d'un raccourci. Renvoie true
+    /// pour quitter.
+    fn execute(self: *Live, command: menu.Command) bool {
+        if (command == .quit) return true;
+        const before = self.options;
+        if (menu.apply(command, &self.options)) self.changed(before);
+        return false;
+    }
+
+    /// Les options ont changé depuis `before` : on applique, on enregistre.
+    fn changed(self: *Live, before: config.Config) void {
+        const now = &self.options;
+        if (now.volume != before.volume or now.muted != before.muted)
+            if (self.audio_stream) |stream| setVolume(stream, now.volume, now.muted);
+        if (now.palette != before.palette) self.colors = now.palette.colors(now.custom);
+        if (now.fullscreen != before.fullscreen) _ = c.SDL_SetWindowFullscreen(self.window, now.fullscreen);
+        if (now.scale != before.scale and !now.fullscreen) {
+            const size = menu.windowSize(now.scale);
+            _ = c.SDL_SetWindowSize(self.window, size[0], size[1]);
+        }
+        _ = saveOptions(self.io, now);
+    }
+
+    /// Nouvelle touche pour `action`, choisie depuis le menu Touches.
+    fn rebind(self: *Live, action: keymap.Action, key: keymap.Keycode) void {
+        const name = std.mem.span(c.SDL_GetKeyName(key));
+        if (name.len == 0) {
+            std.debug.print("cette touche n'a pas de nom pour SDL : choisis-en une autre\n", .{});
+            return;
+        }
+        // Le nom rendu par SDL est temporaire : on le copie.
+        const copy = self.arena.dupe(u8, name) catch return;
+        self.options.key_names.set(action, copy);
+        self.keys.codes.set(action, key);
+        _ = saveOptions(self.io, &self.options);
+    }
+};
+
+fn run(
+    gameboy: *gb.GameBoy,
+    title: []const u8,
+    saver: ?*Saver,
+    options: config.Config,
+    io: std.Io,
+    arena: std.mem.Allocator,
+) !void {
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlError("SDL_Init");
     defer c.SDL_Quit();
 
@@ -177,24 +250,14 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
 
     var window: ?*c.SDL_Window = null;
     var renderer: ?*c.SDL_Renderer = null;
-    if (!c.SDL_CreateWindowAndRenderer(
-        window_title,
-        palette.width * @as(c_int, options.scale),
-        palette.height * @as(c_int, options.scale),
-        c.SDL_WINDOW_RESIZABLE,
-        &window,
-        &renderer,
-    )) return sdlError("SDL_CreateWindowAndRenderer");
+    const size = menu.windowSize(options.scale);
+    if (!c.SDL_CreateWindowAndRenderer(window_title, size[0], size[1], c.SDL_WINDOW_RESIZABLE, &window, &renderer))
+        return sdlError("SDL_CreateWindowAndRenderer");
     defer c.SDL_DestroyWindow(window);
     defer c.SDL_DestroyRenderer(renderer);
-    var fullscreen = options.fullscreen;
-    if (fullscreen) _ = c.SDL_SetWindowFullscreen(window, true);
-    const keys = resolveKeys(options);
-
-    // Si la fenêtre est redimensionnée, l'image garde un facteur
-    // d'échelle entier, centrée avec des bandes noires.
-    if (!c.SDL_SetRenderLogicalPresentation(renderer, palette.width, palette.height, c.SDL_LOGICAL_PRESENTATION_INTEGER_SCALE))
-        return sdlError("SDL_SetRenderLogicalPresentation");
+    const min_size = menu.windowSize(1);
+    _ = c.SDL_SetWindowMinimumSize(window, min_size[0], min_size[1]);
+    if (options.fullscreen) _ = c.SDL_SetWindowFullscreen(window, true);
 
     const texture = c.SDL_CreateTexture(
         renderer,
@@ -210,14 +273,20 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
     // les images, pas la fréquence de l'écran (60, 144 Hz…).
     _ = c.SDL_SetRenderVSync(renderer, 0);
 
-    var muted = options.muted;
     const audio_stream = openAudio(&gameboy.bus.apu);
     defer if (audio_stream) |stream| c.SDL_DestroyAudioStream(stream);
-    if (audio_stream) |stream| setVolume(stream, options.volume, muted);
+    if (audio_stream) |stream| setVolume(stream, options.volume, options.muted);
 
-    var current_palette = options.palette;
-    var colors = current_palette.colors(options.custom);
-    const turbo_speed: pacing.Turbo = .{ .speed = options.turbo };
+    var live: Live = .{
+        .io = io,
+        .arena = arena,
+        .window = window.?,
+        .audio_stream = audio_stream,
+        .options = options,
+        .keys = resolveKeys(&options),
+        .colors = options.palette.colors(options.custom),
+    };
+    var ui: menu.Ui = .{};
 
     var pixels: palette.Pixels = undefined;
     var deadline = c.SDL_GetTicksNS();
@@ -232,15 +301,43 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
                 c.SDL_EVENT_QUIT => return,
                 // Plein écran quitté ou demandé hors de F11 (par le
                 // système) : on suit, pour que F11 bascule dans le bon sens.
-                c.SDL_EVENT_WINDOW_ENTER_FULLSCREEN => fullscreen = true,
-                c.SDL_EVENT_WINDOW_LEAVE_FULLSCREEN => fullscreen = false,
+                c.SDL_EVENT_WINDOW_ENTER_FULLSCREEN, c.SDL_EVENT_WINDOW_LEAVE_FULLSCREEN => {
+                    const fullscreen = event.type == c.SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+                    if (live.options.fullscreen != fullscreen) {
+                        const before = live.options;
+                        live.options.fullscreen = fullscreen;
+                        live.changed(before);
+                    }
+                },
+                c.SDL_EVENT_MOUSE_MOTION => {
+                    _ = c.SDL_ConvertEventToRenderCoordinates(renderer, &event);
+                    ui.mouseMove(currentLayout(renderer.?), &live.options, event.motion.x, event.motion.y);
+                },
+                c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == c.SDL_BUTTON_LEFT) {
+                    _ = c.SDL_ConvertEventToRenderCoordinates(renderer, &event);
+                    if (ui.mouseDown(currentLayout(renderer.?), &live.options, event.button.x, event.button.y)) |command|
+                        if (live.execute(command)) return;
+                },
                 c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                     const down = event.type == c.SDL_EVENT_KEY_DOWN;
-                    if (down and event.key.key == c.SDLK_ESCAPE) return;
+                    const key = event.key.key;
+                    // Échap ferme d'abord le menu ou annule la
+                    // réassignation ; sinon, il quitte.
+                    if (down and key == c.SDLK_ESCAPE) {
+                        if (ui.escape()) continue;
+                        return;
+                    }
                     // Répétition automatique du clavier : la touche est
                     // déjà enfoncée, ce n'est pas un nouvel appui.
                     if (event.key.repeat) continue;
-                    const action = keys.action(event.key.key) orelse continue;
+                    if (down) if (ui.rebinding) |action| {
+                        live.rebind(action, key);
+                        ui.rebinding = null;
+                        continue;
+                    };
+                    const action = live.keys.action(key) orelse continue;
+                    // Les relâchements passent toujours, même menu ouvert :
+                    // sinon un bouton resterait enfoncé pour le jeu.
                     if (action.button()) |button| {
                         gameboy.bus.setButton(button, down);
                         continue;
@@ -255,17 +352,13 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
                             deadline = c.SDL_GetTicksNS();
                         },
                         .mute => if (down) {
-                            muted = !muted;
-                            if (audio_stream) |stream| setVolume(stream, options.volume, muted);
-                            std.debug.print("Son : {s}\n", .{if (muted) "coupé" else "rétabli"});
+                            _ = live.execute(.mute);
                         },
                         .palette => if (down) {
-                            current_palette = current_palette.next();
-                            colors = current_palette.colors(options.custom);
-                            std.debug.print("Palette : {s}\n", .{@tagName(current_palette)});
+                            _ = live.execute(.{ .palette = live.options.palette.next() });
                         },
                         .fullscreen => if (down) {
-                            _ = c.SDL_SetWindowFullscreen(window, !fullscreen);
+                            _ = live.execute(.fullscreen);
                         },
                         else => unreachable, // les boutons, traités plus haut
                     }
@@ -274,27 +367,36 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
             }
         }
 
-        try runFrame(gameboy);
-        frame_count += 1;
-        if (audio_stream) |stream| pushAudio(stream, &gameboy.bus.apu, turbo);
+        // Menu ouvert, touche attendue ou pause : le jeu s'arrête, mais la
+        // fenêtre continue d'être dessinée.
+        const running = !ui.busy();
+        const turbo_speed: pacing.Turbo = .{ .speed = live.options.turbo };
+        if (running) {
+            try runFrame(gameboy);
+            frame_count += 1;
+            fps_frames += 1;
+            if (audio_stream) |stream| pushAudio(stream, &gameboy.bus.apu, turbo);
+        }
         if (saver) |s| if (s.auto.update(s.cart, c.SDL_GetTicksNS())) s.write();
 
-        if (!turbo or frame_count % turbo_speed.presentEvery() == 0) {
-            palette.toRgba(&gameboy.bus.ppu.framebuffer, &colors, &pixels);
+        if (!running or !turbo or frame_count % turbo_speed.presentEvery() == 0) {
+            palette.toRgba(&gameboy.bus.ppu.framebuffer, &live.colors, &pixels);
             if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
                 return sdlError("SDL_UpdateTexture");
-            _ = c.SDL_RenderClear(renderer);
-            _ = c.SDL_RenderTexture(renderer, texture, null, null);
-            _ = c.SDL_RenderPresent(renderer);
+            draw(renderer.?, texture, &ui, &live.options);
         }
 
         var now = c.SDL_GetTicksNS();
-        fps_frames += 1;
         if (now - fps_start >= ns_per_s) {
             const elapsed: f64 = @floatFromInt(now - fps_start);
             const fps = @as(f64, @floatFromInt(fps_frames)) * ns_per_s / elapsed;
-            var buf: [96]u8 = undefined;
-            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}", .{ title, fps, if (muted) " - muet" else "" }, 0)) |t|
+            var buf: [128]u8 = undefined;
+            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}", .{
+                title,
+                fps,
+                if (live.options.muted) " - muet" else "",
+                if (running) "" else " - pause",
+            }, 0)) |t|
                 _ = c.SDL_SetWindowTitle(window, t)
             else |_| {}
             fps_start = now;
@@ -302,11 +404,99 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const 
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
-        const step = if (turbo) turbo_speed.step() orelse continue else pacing.frame_ns;
+        const step = if (turbo and running) turbo_speed.step() orelse continue else pacing.frame_ns;
         deadline = pacing.nextDeadline(deadline, now, step);
         now = c.SDL_GetTicksNS();
         if (deadline > now) c.SDL_DelayNS(deadline - now);
     }
+}
+
+fn currentLayout(renderer: *c.SDL_Renderer) menu.Layout {
+    var w: c_int = 0;
+    var h: c_int = 0;
+    _ = c.SDL_GetRenderOutputSize(renderer, &w, &h);
+    return menu.layout(w, h);
+}
+
+const colors = struct {
+    const background = palette.rgb(0x000000);
+    const bar = palette.rgb(0x202020);
+    const dropdown = palette.rgb(0x303030);
+    const border = palette.rgb(0x707070);
+    const highlight = palette.rgb(0x3A5A9A);
+    const text = palette.rgb(0xE8E8E8);
+    /// Lignes d'information, sans effet au clic.
+    const info = palette.rgb(0x909090);
+};
+
+/// Dessine une image : l'écran du jeu (la texture), le bandeau et le
+/// menu ouvert.
+fn draw(renderer: *c.SDL_Renderer, texture: *c.SDL_Texture, ui: *const menu.Ui, options: *const config.Config) void {
+    const l = currentLayout(renderer);
+    setColor(renderer, colors.background);
+    _ = c.SDL_RenderClear(renderer);
+    _ = c.SDL_RenderTexture(renderer, texture, null, &frect(l.game));
+
+    fillRect(renderer, l.bar, colors.bar);
+    const char = menu.font_size * l.ui;
+    const margin = @divTrunc(menu.font_size, 4) * l.ui;
+    if (ui.rebinding) |action| {
+        var buf: [64]u8 = undefined;
+        const prompt = std.fmt.bufPrint(&buf, "{s} : nouvelle touche ? (Echap)", .{menu.action_labels.get(action)}) catch "?";
+        drawText(renderer, l, colors.text, char, margin, prompt);
+    } else for (std.enums.values(menu.Menu)) |m| {
+        const r = l.titleRect(m);
+        if (ui.open == m) fillRect(renderer, r, colors.highlight);
+        drawText(renderer, l, colors.text, r.x + char, r.y + margin, m.title());
+    }
+
+    const open = ui.open orelse {
+        _ = c.SDL_RenderPresent(renderer);
+        return;
+    };
+    var buf: [menu.max_items]menu.Item = undefined;
+    const items = ui.items(open, options, &buf);
+    const box = l.dropdownRect(open, items);
+    fillRect(renderer, box, colors.dropdown);
+    setColor(renderer, colors.border);
+    _ = c.SDL_RenderRect(renderer, &frect(box));
+    for (items, 0..) |*item, i| {
+        const r = l.itemRect(open, items, i);
+        if (ui.hover == i) fillRect(renderer, r, colors.highlight);
+        const color = if (item.command == null) colors.info else colors.text;
+        var line_buf: [64]u8 = undefined;
+        const line = std.fmt.bufPrint(&line_buf, "{s} {s}", .{ item.mark.text(), item.label }) catch item.label;
+        drawText(renderer, l, color, r.x + margin, r.y + margin, line);
+        const detail = item.detail();
+        const detail_x = r.x + r.w - margin - @as(i32, @intCast(detail.len)) * char;
+        drawText(renderer, l, colors.info, detail_x, r.y + margin, detail);
+    }
+    _ = c.SDL_RenderPresent(renderer);
+}
+
+fn frect(r: menu.Rect) c.SDL_FRect {
+    return .{ .x = @floatFromInt(r.x), .y = @floatFromInt(r.y), .w = @floatFromInt(r.w), .h = @floatFromInt(r.h) };
+}
+
+fn setColor(renderer: *c.SDL_Renderer, color: palette.Rgba) void {
+    _ = c.SDL_SetRenderDrawColor(renderer, color[0], color[1], color[2], color[3]);
+}
+
+fn fillRect(renderer: *c.SDL_Renderer, r: menu.Rect, color: palette.Rgba) void {
+    setColor(renderer, color);
+    _ = c.SDL_RenderFillRect(renderer, &frect(r));
+}
+
+/// Écrit `text` (ASCII) avec la police de SDL, agrandie au facteur du
+/// bandeau, son coin haut gauche en (x, y).
+fn drawText(renderer: *c.SDL_Renderer, l: menu.Layout, color: palette.Rgba, x: i32, y: i32, text: []const u8) void {
+    var buf: [128]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{text}, 0) catch return;
+    const ui: f32 = @floatFromInt(l.ui);
+    setColor(renderer, color);
+    _ = c.SDL_SetRenderScale(renderer, ui, ui);
+    _ = c.SDL_RenderDebugText(renderer, @as(f32, @floatFromInt(x)) / ui, @as(f32, @floatFromInt(y)) / ui, z);
+    _ = c.SDL_SetRenderScale(renderer, 1, 1);
 }
 
 /// Exécute jusqu'à la fin de l'image en cours. Si l'écran est éteint
