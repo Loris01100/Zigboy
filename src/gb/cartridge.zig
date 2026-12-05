@@ -328,15 +328,15 @@ pub const Cartridge = union(enum) {
         };
     }
 
-    /// Recharge la RAM depuis une sauvegarde. Les octets en trop sont
-    /// ignorés : d'autres émulateurs ajoutent l'état de l'horloge à la fin
-    /// du fichier. Remet `ram_dirty` à faux : la RAM égale la sauvegarde.
-    pub fn loadRam(self: *Cartridge, bytes: []const u8) error{SaveTooSmall}!void {
+    /// Recharge la RAM depuis une sauvegarde, qui doit avoir exactement la
+    /// taille de `ram()` : sinon `SaveSizeMismatch` et la RAM reste
+    /// inchangée. Remet `ram_dirty` à faux : la RAM égale la sauvegarde.
+    pub fn loadRam(self: *Cartridge, bytes: []const u8) error{SaveSizeMismatch}!void {
+        if (bytes.len != self.ram().len) return error.SaveSizeMismatch;
         switch (self.*) {
             .rom_only => {},
             inline .mbc1, .mbc3 => |*c| {
-                if (bytes.len < c.ram_size) return error.SaveTooSmall;
-                @memcpy(c.ram[0..c.ram_size], bytes[0..c.ram_size]);
+                @memcpy(c.ram[0..c.ram_size], bytes);
                 c.ram_dirty = false;
             },
         }
@@ -859,27 +859,39 @@ test "sauvegarde : loadRam recharge la RAM" {
     try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xBFFF));
 }
 
-test "sauvegarde : loadRam ignore le surplus, refuse un fichier trop court" {
+test "sauvegarde : loadRam refuse une taille différente de la RAM" {
     const allocator = std.testing.allocator;
     const rom = try fakeBankedRom(allocator, 4, 0x13, 0x02); // 8 Kio
     defer allocator.free(rom);
     var cart = try Cartridge.init(rom);
 
-    // 8 Kio + 48 octets d'horloge ajoutés par d'autres émulateurs.
-    var save: [8 * 1024 + 48]u8 = @splat(0xAB);
+    const save: [8 * 1024]u8 = @splat(0xAB);
     try cart.loadRam(&save);
-    try std.testing.expectEqual(@as(usize, 8 * 1024), cart.ram().len);
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA000, 0x01);
+    try std.testing.expect(cart.ramDirty());
+
+    // Trop long (8 Kio + 48 octets d'horloge d'un autre émulateur) ou trop
+    // court : erreur, RAM et ram_dirty inchangés.
+    const too_long: [8 * 1024 + 48]u8 = @splat(0x22);
+    const too_short: [100]u8 = @splat(0x11);
+    try std.testing.expectError(error.SaveSizeMismatch, cart.loadRam(&too_long));
+    try std.testing.expectError(error.SaveSizeMismatch, cart.loadRam(&too_short));
+    try std.testing.expectError(error.SaveSizeMismatch, cart.loadRam(&.{}));
+    try std.testing.expectEqual(@as(u8, 0x01), cart.ram()[0]);
     try std.testing.expectEqual(@as(u8, 0xAB), cart.ram()[8 * 1024 - 1]);
+    try std.testing.expect(cart.ramDirty());
 
-    // Trop court : erreur, RAM inchangée.
-    const short: [100]u8 = @splat(0x11);
-    try std.testing.expectError(error.SaveTooSmall, cart.loadRam(&short));
-    try std.testing.expectEqual(@as(u8, 0xAB), cart.ram()[0]);
-
-    // Sans RAM : rien à charger, aucune erreur.
+    // Sans RAM : seule une sauvegarde vide est acceptée.
     const rom_only_buf = try allocator.create([32 * 1024]u8);
     defer allocator.destroy(rom_only_buf);
     var rom_only = try Cartridge.init(fakeRom(rom_only_buf, "TETRIS", 0x00));
     try rom_only.loadRam(&.{});
-    try std.testing.expectEqual(@as(usize, 0), rom_only.ram().len);
+    try std.testing.expectError(error.SaveSizeMismatch, rom_only.loadRam(&too_short));
+
+    const rom_no_ram = try fakeBankedRom(allocator, 4, 0x0F, 0x03);
+    defer allocator.free(rom_no_ram);
+    var cart_no_ram = try Cartridge.init(rom_no_ram);
+    try cart_no_ram.loadRam(&.{});
+    try std.testing.expectError(error.SaveSizeMismatch, cart_no_ram.loadRam(&save));
 }
