@@ -171,12 +171,7 @@ pub const Mbc1 = struct {
     }
 
     fn readRom(self: *const Mbc1, bank: usize, offset: u16) u8 {
-        // Une ROM de n banques ne câble que log2(n) lignes d'adresse : les
-        // bits de poids fort du numéro de banque sont simplement ignorés.
-        const bank_count = std.math.ceilPowerOfTwoAssert(usize, @max(1, self.rom.len / rom_bank_size));
-        const index = (bank & (bank_count - 1)) * rom_bank_size + offset;
-        // Garde-fou pour un fichier dont la taille n'est pas une puissance de 2.
-        return if (index < self.rom.len) self.rom[index] else 0xFF;
+        return readRomBank(self.rom, bank, offset);
     }
 
     /// Indice dans `ram` pour une adresse 0xA000..0xBFFF, ou null si la
@@ -188,11 +183,85 @@ pub const Mbc1 = struct {
     }
 };
 
+/// Octet `offset` de la banque `bank` de `rom`.
+fn readRomBank(rom: []const u8, bank: usize, offset: u16) u8 {
+    // Une ROM de n banques ne câble que log2(n) lignes d'adresse : les
+    // bits de poids fort du numéro de banque sont simplement ignorés.
+    const bank_count = std.math.ceilPowerOfTwoAssert(usize, @max(1, rom.len / rom_bank_size));
+    const index = (bank & (bank_count - 1)) * rom_bank_size + offset;
+    // Garde-fou pour un fichier dont la taille n'est pas une puissance de 2.
+    return if (index < rom.len) rom[index] else 0xFF;
+}
+
+/// MBC3 : jusqu'à 2 Mio de ROM (128 banques), 32 Kio de RAM (4 banques)
+/// et une horloge temps réel (RTC), ici simulée sans vraie horloge.
+///
+/// Écritures dans la zone ROM = registres du contrôleur :
+///   0x0000..0x1FFF  RAM et horloge activées si l'octet de poids faible vaut 0xA
+///   0x2000..0x3FFF  banque ROM sur 7 bits (0 → 1, la banque 0x20 est accessible)
+///   0x4000..0x5FFF  0x00..0x03 : banque RAM ; 0x08..0x0C : registre d'horloge
+///   0x6000..0x7FFF  fige l'heure de l'horloge : ignoré
+pub const Mbc3 = struct {
+    pub const max_ram_size = 4 * ram_bank_size;
+
+    rom: []const u8,
+    /// Taille utile de `ram` (0 si la cartouche n'a pas de RAM).
+    ram_size: usize,
+    ram: [max_ram_size]u8 = @splat(0),
+    ram_enabled: bool = false,
+    rom_bank: u7 = 1,
+    /// Dernière valeur écrite en 0x4000..0x5FFF : banque RAM ou registre RTC.
+    ram_select: u8 = 0,
+
+    pub fn init(rom: []const u8, ram_size: usize) Mbc3 {
+        return .{ .rom = rom, .ram_size = @min(ram_size, max_ram_size) };
+    }
+
+    pub fn read(self: *const Mbc3, addr: u16) u8 {
+        return switch (addr) {
+            0x0000...0x3FFF => readRomBank(self.rom, 0, addr),
+            0x4000...0x7FFF => readRomBank(self.rom, self.rom_bank, addr - 0x4000),
+            0xA000...0xBFFF => if (!self.ram_enabled) 0xFF else switch (self.ram_select) {
+                0x00...0x03 => if (self.ramIndex(addr)) |i| self.ram[i] else 0xFF,
+                // Registres de l'horloge (secondes, minutes, heures, jour) :
+                // pas d'horloge réelle, ils restent à 0.
+                0x08...0x0C => 0x00,
+                else => 0xFF,
+            },
+            else => 0xFF,
+        };
+    }
+
+    pub fn write(self: *Mbc3, addr: u16, value: u8) void {
+        switch (addr) {
+            0x0000...0x1FFF => self.ram_enabled = (value & 0x0F) == 0x0A,
+            0x2000...0x3FFF => {
+                const bank: u7 = @truncate(value);
+                self.rom_bank = if (bank == 0) 1 else bank;
+            },
+            0x4000...0x5FFF => self.ram_select = value,
+            // Verrouillage de l'heure (latch) : pas d'horloge, rien à figer.
+            0x6000...0x7FFF => {},
+            0xA000...0xBFFF => if (self.ram_enabled and self.ram_select <= 0x03) {
+                if (self.ramIndex(addr)) |i| self.ram[i] = value;
+                // Une écriture dans un registre d'horloge est ignorée.
+            },
+            else => {},
+        }
+    }
+
+    /// Indice dans `ram` pour une adresse 0xA000..0xBFFF de la banque
+    /// choisie, ou null si la cartouche n'a pas de RAM.
+    fn ramIndex(self: *const Mbc3, addr: u16) ?usize {
+        if (self.ram_size == 0) return null;
+        return (@as(usize, self.ram_select) * ram_bank_size + (addr - 0xA000)) % self.ram_size;
+    }
+};
+
 pub const Cartridge = union(enum) {
     rom_only: RomOnly,
     mbc1: Mbc1,
-    /// Pas encore implémenté : `init` renvoie `error.UnsupportedCartridge`.
-    mbc3: void,
+    mbc3: Mbc3,
 
     /// `rom` doit vivre au moins aussi longtemps que la cartouche.
     pub fn init(rom: []const u8) Error!Cartridge {
@@ -201,6 +270,9 @@ pub const Cartridge = union(enum) {
             0x00 => .{ .rom_only = .{ .rom = rom } },
             0x01 => .{ .mbc1 = .init(rom, 0) },
             0x02, 0x03 => .{ .mbc1 = .init(rom, h.ram_size) },
+            // 0x0F (horloge) et 0x11 n'ont pas de RAM.
+            0x0F, 0x11 => .{ .mbc3 = .init(rom, 0) },
+            0x10, 0x12, 0x13 => .{ .mbc3 = .init(rom, h.ram_size) },
             else => error.UnsupportedCartridge,
         };
     }
@@ -214,7 +286,7 @@ pub const Cartridge = union(enum) {
         return switch (self.*) {
             .rom_only => |c| c.read(addr),
             .mbc1 => |*c| c.read(addr),
-            .mbc3 => unreachable,
+            .mbc3 => |*c| c.read(addr),
         };
     }
 
@@ -222,7 +294,7 @@ pub const Cartridge = union(enum) {
         switch (self.*) {
             .rom_only => |*c| c.write(addr, value),
             .mbc1 => |*c| c.write(addr, value),
-            .mbc3 => unreachable,
+            .mbc3 => |*c| c.write(addr, value),
         }
     }
 
@@ -230,7 +302,7 @@ pub const Cartridge = union(enum) {
         return switch (self.*) {
             .rom_only => |c| c.rom,
             .mbc1 => |*c| c.rom,
-            .mbc3 => unreachable,
+            .mbc3 => |*c| c.rom,
         };
     }
 };
@@ -287,11 +359,6 @@ test "type inconnu : UnsupportedCartridge" {
     var buf: [32 * 1024]u8 = undefined;
     const rom = fakeRom(&buf, "INCONNU", 0xEE);
     try std.testing.expectError(error.UnsupportedCartridge, Cartridge.init(rom));
-}
-
-test "MBC3 : pas encore géré" {
-    var buf: [32 * 1024]u8 = undefined;
-    try std.testing.expectError(error.UnsupportedCartridge, Cartridge.init(fakeRom(&buf, "A", 0x13)));
 }
 
 test "ROM ONLY : lecture et écriture ignorée" {
@@ -498,4 +565,126 @@ test "MBC1 sans RAM : 0xFF même activée" {
     cart.write(0x0000, 0x0A);
     cart.write(0xA000, 0x12);
     try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+}
+
+test "MBC3 : types 0x0F à 0x13 reconnus" {
+    const allocator = std.testing.allocator;
+    for ([_]u8{ 0x0F, 0x10, 0x11, 0x12, 0x13 }) |cartridge_type| {
+        const rom = try fakeBankedRom(allocator, 4, cartridge_type, 0x03);
+        defer allocator.free(rom);
+        const cart = try Cartridge.init(rom);
+        try std.testing.expect(cart == .mbc3);
+        // 0x0F et 0x11 n'ont pas de RAM, même si l'en-tête en annonce.
+        const expected_ram: usize = if (cartridge_type == 0x0F or cartridge_type == 0x11) 0 else 32 * 1024;
+        try std.testing.expectEqual(expected_ram, cart.mbc3.ram_size);
+    }
+}
+
+test "MBC3 : banque ROM sur 7 bits, 0 devient 1" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 128, 0x11, 0x00); // 2 Mio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    cart.write(0x2000, 5);
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x7FFF));
+    // Contrairement au MBC1, 0x20, 0x40 et 0x60 sont accessibles.
+    for ([_]u8{ 0x20, 0x40, 0x60, 0x7F }) |bank| {
+        cart.write(0x3FFF, bank);
+        try std.testing.expectEqual(bank, cart.read(0x4000));
+    }
+    // 0 devient 1 ; le bit 7 est ignoré (0x80 → 0 → 1, 0x85 → 5).
+    cart.write(0x2000, 0);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    cart.write(0x2000, 0x80);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    cart.write(0x2000, 0x85);
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x4000));
+    // 0x0000..0x3FFF reste sur la banque 0.
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x3FFF));
+}
+
+test "MBC3 : numéro de banque masqué selon la taille de la ROM" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x11, 0x00); // 64 Kio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x2000, 0x46); // 0x46 & 3 = 2
+    try std.testing.expectEqual(@as(u8, 2), cart.read(0x4000));
+}
+
+test "MBC3 : RAM désactivée par défaut, 4 banques" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x13, 0x03); // 32 Kio de RAM
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    cart.write(0xA000, 0x12); // ignorée
+    cart.write(0x0000, 0x0A);
+    try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
+
+    for ([_]u8{ 0, 1, 2, 3 }) |bank| {
+        cart.write(0x4000, bank);
+        cart.write(0xA000, 0x10 + bank);
+        cart.write(0xBFFF, 0x20 + bank);
+    }
+    for ([_]u8{ 0, 1, 2, 3 }) |bank| {
+        cart.write(0x5FFF, bank);
+        try std.testing.expectEqual(0x10 + bank, cart.read(0xA000));
+        try std.testing.expectEqual(0x20 + bank, cart.read(0xBFFF));
+    }
+
+    // Désactivée : 0xFF, et le contenu est conservé.
+    cart.write(0x0000, 0x00);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    cart.write(0x0000, 0x0A);
+    try std.testing.expectEqual(@as(u8, 0x13), cart.read(0xA000));
+}
+
+test "MBC3 : registres d'horloge lus à 0, écritures ignorées" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x10, 0x03);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0x4000, 0);
+    cart.write(0xA000, 0x55);
+
+    for ([_]u8{ 0x08, 0x09, 0x0A, 0x0B, 0x0C }) |reg| {
+        cart.write(0x4000, reg);
+        cart.write(0xA000, 0x99); // ignorée
+        try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
+        try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xBFFF));
+    }
+
+    // Le latch (0x6000..0x7FFF) est ignoré : rien d'autre ne bouge.
+    cart.write(0x2000, 3);
+    cart.write(0x6000, 0x00);
+    cart.write(0x6000, 0x01);
+    try std.testing.expectEqual(@as(u8, 3), cart.read(0x4000));
+
+    // Retour à la banque RAM 0 : intacte malgré les écritures RTC.
+    cart.write(0x4000, 0);
+    try std.testing.expectEqual(@as(u8, 0x55), cart.read(0xA000));
+
+    // RAM désactivée : l'horloge non plus n'est pas lisible.
+    cart.write(0x4000, 0x08);
+    cart.write(0x0000, 0x00);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+}
+
+test "MBC3 sans RAM : 0xFF même activée, horloge lisible" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x0F, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA000, 0x12);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    cart.write(0x4000, 0x08);
+    try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
 }
