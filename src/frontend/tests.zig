@@ -6,4 +6,5 @@ test {
     _ = @import("pacing.zig");
     _ = @import("save.zig");
     _ = @import("audio.zig");
+    _ = @import("config.zig");
 }

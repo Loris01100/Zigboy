@@ -18,23 +18,39 @@ pub const clock_hz = 4_194_304;
 pub const frame_ns: u64 = gb.ppu.dots_per_frame * 1_000_000_000 / clock_hz;
 
 /// L'échéance de l'image suivante, à partir de celle de l'image en cours
-/// (`deadline`) et de l'heure actuelle (`now`). L'appelant attend jusqu'à
+/// (`deadline`), de l'heure actuelle (`now`) et de la durée d'une image
+/// (`step` : `frame_ns`, ou moins en accéléré). L'appelant attend jusqu'à
 /// la valeur renvoyée si elle est dans le futur.
 ///
 /// Un petit retard (moins d'une image) est rattrapé : l'image suivante
 /// part tout de suite et l'échéance reste sur la grille. Au-delà (fenêtre
 /// déplacée, machine surchargée, point d'arrêt), on recale l'échéance sur
 /// maintenant au lieu d'enchaîner des images en rafale pour rattraper.
-pub fn nextDeadline(deadline: u64, now: u64) u64 {
-    const next = deadline + frame_ns;
-    if (now >= next + frame_ns) return now;
+pub fn nextDeadline(deadline: u64, now: u64, step: u64) u64 {
+    const next = deadline + step;
+    if (now >= next + step) return now;
     return next;
 }
 
-/// En accélération (Tab maintenu), on n'attend plus entre les images et
-/// on n'en affiche qu'une sur `turbo_present_every` : l'envoi à la carte
-/// graphique coûterait plus cher que l'émulation elle-même.
-pub const turbo_present_every = 8;
+/// Accélération (Tab maintenu) à la vitesse `speed` (option
+/// `affichage.turbo`) : ×`speed`, ou au plus vite si 0.
+pub const Turbo = struct {
+    speed: u8,
+
+    /// Durée d'une image accélérée, null si on n'attend pas du tout.
+    pub fn step(self: Turbo) ?u64 {
+        if (self.speed == 0) return null;
+        return frame_ns / self.speed;
+    }
+
+    /// On n'affiche qu'une image émulée sur `presentEvery()` : l'envoi à
+    /// la carte graphique coûterait plus cher que l'émulation elle-même.
+    /// À ×N, une sur N, soit toujours ~60 images affichées par seconde ;
+    /// au plus vite, une sur 8.
+    pub fn presentEvery(self: Turbo) u64 {
+        return if (self.speed == 0) 8 else self.speed;
+    }
+};
 
 const std = @import("std");
 
@@ -45,7 +61,7 @@ test "frame_ns : 59,73 images par seconde" {
 }
 
 test "nextDeadline : en avance, l'échéance avance d'une image" {
-    try std.testing.expectEqual(1000 + frame_ns, nextDeadline(1000, 1000 + 5_000_000));
+    try std.testing.expectEqual(1000 + frame_ns, nextDeadline(1000, 1000 + 5_000_000, frame_ns));
 }
 
 test "nextDeadline : l'échéance s'accumule, sans dériver" {
@@ -54,17 +70,29 @@ test "nextDeadline : l'échéance s'accumule, sans dériver" {
     var deadline: u64 = 0;
     for (0..600) |_| {
         const now = deadline + frame_ns + 1_000_000;
-        deadline = nextDeadline(deadline, now);
+        deadline = nextDeadline(deadline, now, frame_ns);
     }
     try std.testing.expectEqual(600 * frame_ns, deadline);
 }
 
 test "nextDeadline : un retard de moins d'une image est rattrapé" {
     const now = frame_ns + frame_ns / 2;
-    try std.testing.expectEqual(frame_ns, nextDeadline(0, now));
+    try std.testing.expectEqual(frame_ns, nextDeadline(0, now, frame_ns));
 }
 
 test "nextDeadline : un gros retard recale l'échéance sur maintenant" {
     const now = 10 * frame_ns + 123;
-    try std.testing.expectEqual(now, nextDeadline(0, now));
+    try std.testing.expectEqual(now, nextDeadline(0, now, frame_ns));
+}
+
+test "Turbo : ×4 attend un quart d'image et affiche une image sur 4" {
+    const turbo: Turbo = .{ .speed = 4 };
+    try std.testing.expectEqual(frame_ns / 4, turbo.step().?);
+    try std.testing.expectEqual(@as(u64, 4), turbo.presentEvery());
+}
+
+test "Turbo : vitesse 0, au plus vite" {
+    const turbo: Turbo = .{ .speed = 0 };
+    try std.testing.expectEqual(@as(?u64, null), turbo.step());
+    try std.testing.expectEqual(@as(u64, 8), turbo.presentEvery());
 }

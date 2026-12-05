@@ -2,10 +2,15 @@
 //!
 //! Boucle : on exécute des instructions jusqu'à la fin d'une image
 //! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
-//! une texture affichée à l'échelle ×4, puis on attend l'échéance de
-//! l'image suivante (59,73 Hz, voir pacing.zig). Les FPS mesurés
-//! s'affichent dans le titre de la fenêtre. Tab maintenu accélère :
-//! plus d'attente, et une image affichée sur huit.
+//! une texture agrandie à l'échelle entière, puis on attend l'échéance
+//! de l'image suivante (59,73 Hz, voir pacing.zig). Les FPS mesurés
+//! s'affichent dans le titre de la fenêtre. Tab maintenu accélère.
+//!
+//! Options : zigboy.ini, dans le dossier courant, lu au lancement et créé
+//! avec les valeurs par défaut s'il manque (config.zig) : volume, échelle,
+//! palette, touches… En jeu, M coupe le son, F1 change de palette, F11
+//! bascule en plein écran (touches réglables) ; ces changements ne sont
+//! pas enregistrés dans le fichier.
 //!
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
 //! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
@@ -25,6 +30,7 @@ const keymap = @import("keymap.zig");
 const pacing = @import("pacing.zig");
 const save = @import("save.zig");
 const audio = @import("audio.zig");
+const config = @import("config.zig");
 
 // keymap.zig recopie les codes SDL pour rester testable sans SDL :
 // on vérifie ici qu'ils n'ont pas dérivé.
@@ -35,11 +41,11 @@ comptime {
         .{ k.up, c.SDLK_UP },            .{ k.down, c.SDLK_DOWN },
         .{ k.x, c.SDLK_X },              .{ k.z, c.SDLK_Z },
         .{ k.@"return", c.SDLK_RETURN }, .{ k.backspace, c.SDLK_BACKSPACE },
-        .{ k.tab, c.SDLK_TAB },
+        .{ k.tab, c.SDLK_TAB },          .{ k.m, c.SDLK_M },
+        .{ k.f1, c.SDLK_F1 },            .{ k.f11, c.SDLK_F11 },
     }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
 }
 
-const scale = 4;
 /// Une image dure 70 224 dots, soit 17 556 M-cycles (~16,74 ms).
 const m_cycles_per_frame = gb.ppu.dots_per_frame / 4;
 const ns_per_s = 1_000_000_000;
@@ -52,6 +58,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("usage : {s} <rom.gb>\n", .{args[0]});
         return;
     }
+
+    const options = loadOptions(init.io, arena);
 
     const path = args[1];
     const rom = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(max_rom_size + 1)) catch |err| {
@@ -99,7 +107,47 @@ pub fn main(init: std.process.Init) !void {
     // de la fenêtre ou erreur.
     defer if (saver) |*s| if (s.auto.pending(s.cart)) s.write();
 
-    try run(gameboy, header.title, if (saver) |*s| s else null);
+    try run(gameboy, header.title, if (saver) |*s| s else null, &options);
+}
+
+/// Lit zigboy.ini, ou le crée avec les valeurs par défaut. Un fichier
+/// illisible ou des lignes fautives sont signalés sans arrêter le jeu.
+fn loadOptions(io: std.Io, arena: std.mem.Allocator) config.Config {
+    const cwd = std.Io.Dir.cwd();
+    const text = cwd.readFileAlloc(io, config.file_name, arena, .limited(64 * 1024)) catch |err| {
+        if (err != error.FileNotFound) {
+            std.debug.print("impossible de lire {s} ({s}) : options par défaut\n", .{ config.file_name, @errorName(err) });
+        } else if (cwd.writeFile(io, .{ .sub_path = config.file_name, .data = config.default_text })) |_| {
+            std.debug.print("Options : {s} (créé, valeurs par défaut)\n", .{config.file_name});
+        } else |write_err| {
+            std.debug.print("impossible de créer {s} ({s}) : options par défaut\n", .{ config.file_name, @errorName(write_err) });
+        }
+        return .{};
+    };
+    var warnings: config.Warnings = .{};
+    const options = config.parse(text, &warnings);
+    for (warnings.slice()) |w| std.debug.print("{s}, ligne {d} : {s} (ligne ignorée)\n", .{ config.file_name, w.line, w.message });
+    if (warnings.count > warnings.slice().len)
+        std.debug.print("{s} : {d} autres lignes ignorées\n", .{ config.file_name, warnings.count - warnings.slice().len });
+    std.debug.print("Options : {s}\n", .{config.file_name});
+    return options;
+}
+
+/// Les codes des touches choisies dans les options. Un nom que SDL ne
+/// connaît pas est signalé, et l'action garde sa touche par défaut.
+/// Après SDL_Init : la conversion dépend de la disposition du clavier.
+fn resolveKeys(options: *const config.Config) keymap.Keymap {
+    var map: keymap.Keymap = .{};
+    for (options.key_names.values, &map.codes.values, config.key_options.values) |name, *code, option| {
+        var buf: [64]u8 = undefined;
+        const key = if (std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0)) |z| c.SDL_GetKeyFromName(z) else |_| c.SDLK_UNKNOWN;
+        if (key == c.SDLK_UNKNOWN) {
+            std.debug.print("{s} : touche « {s} » inconnue pour {s}, touche par défaut gardée\n", .{ config.file_name, name, option });
+            continue;
+        }
+        code.* = key;
+    }
+    return map;
 }
 
 /// Le .sav d'une cartouche à pile et sa sauvegarde automatique.
@@ -120,7 +168,7 @@ const Saver = struct {
     }
 };
 
-fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
+fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver, options: *const config.Config) !void {
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlError("SDL_Init");
     defer c.SDL_Quit();
 
@@ -131,14 +179,17 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
     var renderer: ?*c.SDL_Renderer = null;
     if (!c.SDL_CreateWindowAndRenderer(
         window_title,
-        palette.width * scale,
-        palette.height * scale,
+        palette.width * @as(c_int, options.scale),
+        palette.height * @as(c_int, options.scale),
         c.SDL_WINDOW_RESIZABLE,
         &window,
         &renderer,
     )) return sdlError("SDL_CreateWindowAndRenderer");
     defer c.SDL_DestroyWindow(window);
     defer c.SDL_DestroyRenderer(renderer);
+    var fullscreen = options.fullscreen;
+    if (fullscreen) _ = c.SDL_SetWindowFullscreen(window, true);
+    const keys = resolveKeys(options);
 
     // Si la fenêtre est redimensionnée, l'image garde un facteur
     // d'échelle entier, centrée avec des bandes noires.
@@ -159,8 +210,14 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
     // les images, pas la fréquence de l'écran (60, 144 Hz…).
     _ = c.SDL_SetRenderVSync(renderer, 0);
 
+    var muted = options.muted;
     const audio_stream = openAudio(&gameboy.bus.apu);
     defer if (audio_stream) |stream| c.SDL_DestroyAudioStream(stream);
+    if (audio_stream) |stream| setVolume(stream, options.volume, muted);
+
+    var current_palette = options.palette;
+    var colors = current_palette.colors(options.custom);
+    const turbo_speed: pacing.Turbo = .{ .speed = options.turbo };
 
     var pixels: palette.Pixels = undefined;
     var deadline = c.SDL_GetTicksNS();
@@ -173,21 +230,45 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
         while (c.SDL_PollEvent(&event)) {
             switch (event.type) {
                 c.SDL_EVENT_QUIT => return,
+                // Plein écran quitté ou demandé hors de F11 (par le
+                // système) : on suit, pour que F11 bascule dans le bon sens.
+                c.SDL_EVENT_WINDOW_ENTER_FULLSCREEN => fullscreen = true,
+                c.SDL_EVENT_WINDOW_LEAVE_FULLSCREEN => fullscreen = false,
                 c.SDL_EVENT_KEY_DOWN, c.SDL_EVENT_KEY_UP => {
                     const down = event.type == c.SDL_EVENT_KEY_DOWN;
                     if (down and event.key.key == c.SDLK_ESCAPE) return;
                     // Répétition automatique du clavier : la touche est
                     // déjà enfoncée, ce n'est pas un nouvel appui.
                     if (event.key.repeat) continue;
-                    if (event.key.key == keymap.keys.tab) {
-                        turbo = down;
-                        // Au relâchement, l'échéance repart de maintenant :
-                        // sinon, restée loin dans le passé, elle ferait
-                        // enchaîner des images (ou se recaler) au hasard.
-                        if (!down) deadline = c.SDL_GetTicksNS();
+                    const action = keys.action(event.key.key) orelse continue;
+                    if (action.button()) |button| {
+                        gameboy.bus.setButton(button, down);
                         continue;
                     }
-                    if (keymap.button(event.key.key)) |button| gameboy.bus.setButton(button, down);
+                    switch (action) {
+                        .turbo => {
+                            turbo = down;
+                            // L'échéance repart de maintenant : sinon,
+                            // restée loin dans le passé (ou calée sur
+                            // l'autre vitesse), elle ferait enchaîner des
+                            // images (ou se recaler) au hasard.
+                            deadline = c.SDL_GetTicksNS();
+                        },
+                        .mute => if (down) {
+                            muted = !muted;
+                            if (audio_stream) |stream| setVolume(stream, options.volume, muted);
+                            std.debug.print("Son : {s}\n", .{if (muted) "coupé" else "rétabli"});
+                        },
+                        .palette => if (down) {
+                            current_palette = current_palette.next();
+                            colors = current_palette.colors(options.custom);
+                            std.debug.print("Palette : {s}\n", .{@tagName(current_palette)});
+                        },
+                        .fullscreen => if (down) {
+                            _ = c.SDL_SetWindowFullscreen(window, !fullscreen);
+                        },
+                        else => unreachable, // les boutons, traités plus haut
+                    }
                 },
                 else => {},
             }
@@ -198,8 +279,8 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
         if (audio_stream) |stream| pushAudio(stream, &gameboy.bus.apu, turbo);
         if (saver) |s| if (s.auto.update(s.cart, c.SDL_GetTicksNS())) s.write();
 
-        if (!turbo or frame_count % pacing.turbo_present_every == 0) {
-            palette.toRgba(&gameboy.bus.ppu.framebuffer, &pixels);
+        if (!turbo or frame_count % turbo_speed.presentEvery() == 0) {
+            palette.toRgba(&gameboy.bus.ppu.framebuffer, &colors, &pixels);
             if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
                 return sdlError("SDL_UpdateTexture");
             _ = c.SDL_RenderClear(renderer);
@@ -213,7 +294,7 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
             const elapsed: f64 = @floatFromInt(now - fps_start);
             const fps = @as(f64, @floatFromInt(fps_frames)) * ns_per_s / elapsed;
             var buf: [96]u8 = undefined;
-            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS", .{ title, fps }, 0)) |t|
+            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}", .{ title, fps, if (muted) " - muet" else "" }, 0)) |t|
                 _ = c.SDL_SetWindowTitle(window, t)
             else |_| {}
             fps_start = now;
@@ -221,8 +302,8 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
-        if (turbo) continue;
-        deadline = pacing.nextDeadline(deadline, now);
+        const step = if (turbo) turbo_speed.step() orelse continue else pacing.frame_ns;
+        deadline = pacing.nextDeadline(deadline, now, step);
         now = c.SDL_GetTicksNS();
         if (deadline > now) c.SDL_DelayNS(deadline - now);
     }
@@ -260,13 +341,18 @@ fn openAudio(apu: *gb.Apu) ?*c.SDL_AudioStream {
         std.debug.print("pas de son : SDL_OpenAudioDeviceStream : {s}\n", .{c.SDL_GetError()});
         return null;
     };
-    // Quatre canaux à fond atteignent ±1 (un peu plus avec le filtre
-    // passe-haut) : on garde de la marge contre l'écrêtage.
-    _ = c.SDL_SetAudioStreamGain(stream, audio.gain);
     // Le flux s'ouvre en pause.
     _ = c.SDL_ResumeAudioStreamDevice(stream);
     apu.setSampleRate(audio.sample_rate);
     return stream;
+}
+
+/// Volume de sortie : `volume` % de `audio.gain`, ou rien si `muted`.
+/// Quatre canaux à fond atteignent ±1 (un peu plus avec le filtre
+/// passe-haut) : `audio.gain` garde de la marge contre l'écrêtage.
+fn setVolume(stream: *c.SDL_AudioStream, volume: u8, muted: bool) void {
+    const fraction: f32 = if (muted) 0 else @as(f32, @floatFromInt(volume)) / 100;
+    _ = c.SDL_SetAudioStreamGain(stream, audio.gain * fraction);
 }
 
 /// Pousse les échantillons de l'image qui vient d'être émulée (voir
