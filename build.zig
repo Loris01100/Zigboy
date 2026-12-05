@@ -47,9 +47,9 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     // zig build test : tests du cœur et de la partie du frontend qui ne
-    // touche pas à SDL (palette.zig, keymap.zig, pacing.zig). Le paquet
-    // SDL est téléchargé (la configuration le déclare) mais rien ici ne le
-    // compile : la CI n'a besoin ni de X11 ni de Wayland.
+    // touche pas à SDL (palette.zig, keymap.zig, pacing.zig, save.zig). Le
+    // paquet SDL est téléchargé (la configuration le déclare) mais rien ici
+    // ne le compile : la CI n'a besoin ni de X11 ni de Wayland.
     const test_step = b.step("test", "Lance les tests");
     const gb_tests = b.addTest(.{ .root_module = gb });
     test_step.dependOn(&b.addRunArtifact(gb_tests).step);

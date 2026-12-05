@@ -7,6 +7,9 @@
 //! s'affichent dans le titre de la fenêtre. Tab maintenu accélère :
 //! plus d'attente, et une image affichée sur huit.
 //!
+//! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
+//! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
+//!
 //! Seul cet exécutable dépend de SDL (`c`, les en-têtes traduits par
 //! translate-c) ; le cœur `gb` reste sans dépendance.
 
@@ -16,6 +19,7 @@ const c = @import("c");
 const palette = @import("palette.zig");
 const keymap = @import("keymap.zig");
 const pacing = @import("pacing.zig");
+const save = @import("save.zig");
 
 // keymap.zig recopie les codes SDL pour rester testable sans SDL :
 // on vérifie ici qu'ils n'ont pas dérivé.
@@ -67,10 +71,51 @@ pub fn main(init: std.process.Init) !void {
     const gameboy = try arena.create(gb.GameBoy);
     gameboy.* = gb.GameBoy.init(cart);
 
-    try run(gameboy, header.title);
+    // Sans pile (ou sans RAM), rien à sauvegarder.
+    var saver: ?Saver = null;
+    if (gameboy.bus.cart.hasBattery() and gameboy.bus.cart.ram().len > 0) {
+        const sav_path = try save.savePath(arena, path);
+        const loaded = save.load(init.io, std.Io.Dir.cwd(), sav_path, arena, &gameboy.bus.cart) catch |err| {
+            // On s'arrête plutôt que de jouer sans : la première
+            // sauvegarde automatique écraserait ce fichier.
+            switch (err) {
+                error.SaveSizeMismatch => std.debug.print(
+                    "{s} refusé : sa taille ne correspond pas à la RAM de la cartouche ({d} octets)\n",
+                    .{ sav_path, gameboy.bus.cart.ram().len },
+                ),
+                else => std.debug.print("impossible de lire {s} : {s}\n", .{ sav_path, @errorName(err) }),
+            }
+            std.process.exit(1);
+        };
+        std.debug.print("Sauvegarde : {s}{s}\n", .{ sav_path, if (loaded) " (chargée)" else " (nouvelle)" });
+        saver = .{ .io = init.io, .path = sav_path, .cart = &gameboy.bus.cart };
+    }
+    // À la fermeture, quelle que soit la sortie de `run` : Échap, croix
+    // de la fenêtre ou erreur.
+    defer if (saver) |*s| if (s.auto.pending(s.cart)) s.write();
+
+    try run(gameboy, header.title, if (saver) |*s| s else null);
 }
 
-fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
+/// Le .sav d'une cartouche à pile et sa sauvegarde automatique.
+const Saver = struct {
+    io: std.Io,
+    path: []const u8,
+    cart: *gb.Cartridge,
+    auto: save.AutoSave = .{},
+
+    /// Écrit le fichier. Un échec est signalé sans arrêter le jeu : la RAM
+    /// reste en attente et sera réessayée à la prochaine échéance.
+    fn write(self: *Saver) void {
+        save.write(self.io, std.Io.Dir.cwd(), self.path, self.cart.ram()) catch |err| {
+            std.debug.print("impossible d'écrire {s} : {s}\n", .{ self.path, @errorName(err) });
+            return;
+        };
+        self.auto.saved(self.cart);
+    }
+};
+
+fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return sdlError("SDL_Init");
     defer c.SDL_Quit();
 
@@ -142,6 +187,7 @@ fn run(gameboy: *gb.GameBoy, title: []const u8) !void {
 
         try runFrame(gameboy);
         frame_count += 1;
+        if (saver) |s| if (s.auto.update(s.cart, c.SDL_GetTicksNS())) s.write();
 
         if (!turbo or frame_count % pacing.turbo_present_every == 0) {
             palette.toRgba(&gameboy.bus.ppu.framebuffer, &pixels);
