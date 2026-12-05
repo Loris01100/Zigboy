@@ -322,8 +322,10 @@ fn run(
                 },
                 c.SDL_EVENT_MOUSE_MOTION => {
                     _ = c.SDL_ConvertEventToRenderCoordinates(renderer, &event);
-                    ui.mouseMove(currentLayout(renderer.?), &live.options, event.motion.x, event.motion.y);
+                    if (ui.mouseMove(currentLayout(renderer.?), &live.options, event.motion.x, event.motion.y)) |command|
+                        _ = live.execute(command);
                 },
+                c.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == c.SDL_BUTTON_LEFT) ui.mouseUp(),
                 c.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == c.SDL_BUTTON_LEFT) {
                     _ = c.SDL_ConvertEventToRenderCoordinates(renderer, &event);
                     if (ui.mouseDown(currentLayout(renderer.?), &live.options, event.button.x, event.button.y)) |command|
@@ -464,6 +466,9 @@ const colors = struct {
     const text = palette.rgb(0xE8E8E8);
     /// Lignes d'information, sans effet au clic.
     const info = palette.rgb(0x909090);
+    /// Barre de réglage : le fond, puis la partie remplie.
+    const track = palette.rgb(0x505050);
+    const fill = palette.rgb(0xE8E8E8);
 };
 
 /// Dessine une image : l'écran du jeu (la texture), le bandeau et le
@@ -500,6 +505,12 @@ fn draw(renderer: *c.SDL_Renderer, texture: *c.SDL_Texture, ui: *const menu.Ui, 
     for (items, 0..) |*item, i| {
         const r = l.itemRect(open, items, i);
         if (ui.hover == i) fillRect(renderer, r, colors.highlight);
+        if (item.slider) |value| {
+            const track = l.sliderRect(open, items, i);
+            fillRect(renderer, track, colors.track);
+            fillRect(renderer, .{ .x = track.x, .y = track.y, .w = @divTrunc(track.w * value, 100), .h = track.h }, colors.fill);
+            continue;
+        }
         const color = if (item.command == null) colors.info else colors.text;
         var line_buf: [64]u8 = undefined;
         const line = std.fmt.bufPrint(&line_buf, "{s} {s}", .{ item.mark.text(), item.label }) catch item.label;

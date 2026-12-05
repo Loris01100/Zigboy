@@ -125,6 +125,15 @@ pub const Layout = struct {
         };
     }
 
+    /// La barre d'une entrée `slider` : toute la largeur de l'entrée moins
+    /// une marge, un tiers de sa hauteur, centrée.
+    pub fn sliderRect(self: Layout, menu: Menu, items: []const Item, index: usize) Rect {
+        const r = self.itemRect(menu, items, index);
+        const margin = font_size * self.ui;
+        const h = @divTrunc(r.h, 3);
+        return .{ .x = r.x + margin, .y = r.y + @divTrunc(r.h - h, 2), .w = r.w - 2 * margin, .h = h };
+    }
+
     /// L'entrée sous le point (x, y), s'il y en a une.
     pub fn itemAt(self: Layout, menu: Menu, items: []const Item, x: f32, y: f32) ?usize {
         for (0..items.len) |i| if (self.itemRect(menu, items, i).contains(x, y)) return i;
@@ -166,8 +175,16 @@ pub fn windowSize(scale: u8) [2]i32 {
     return .{ w, palette.height * @as(i32, scale) + line_height * ui };
 }
 
-/// Pas du volume, en points de pourcentage, au menu comme au clavier.
+/// Pas du volume des raccourcis clavier, en points de pourcentage.
 pub const volume_step = 10;
+
+/// La valeur (0 à 100, par pas de 5) au point d'abscisse `x` de la barre
+/// `track` ; au-delà des bords, 0 ou 100.
+pub fn sliderValue(track: Rect, x: f32) u8 {
+    const fraction = (x - @as(f32, @floatFromInt(track.x))) / @as(f32, @floatFromInt(@max(1, track.w)));
+    const percent = std.math.clamp(fraction, 0, 1) * 100;
+    return @intFromFloat(@round(percent / 5) * 5);
+}
 
 /// Ce que fait une entrée de menu (ou un raccourci clavier).
 pub const Command = union(enum) {
@@ -176,6 +193,8 @@ pub const Command = union(enum) {
     mute,
     /// Ajoute (ou retire) des points de volume.
     volume: i8,
+    /// Volume choisi sur la barre, de 0 à 100.
+    set_volume: u8,
     fullscreen,
     scale: u8,
     turbo: u8,
@@ -212,6 +231,9 @@ pub const Item = struct {
     detail_len: u8 = 0,
     /// null : une ligne d'information, sans effet au clic.
     command: ?Command = null,
+    /// Une barre de 0 à 100 % remplie jusqu'à cette valeur, à la place du
+    /// texte : cliquer ou glisser dessus choisit la valeur.
+    slider: ?u8 = null,
 
     pub fn detail(self: *const Item) []const u8 {
         return self.detail_buf[0..self.detail_len];
@@ -279,6 +301,8 @@ pub const Ui = struct {
     /// L'action dont on attend la nouvelle touche.
     rebinding: ?Action = null,
     paused: bool = false,
+    /// Le bouton de la souris est tenu sur une barre : elle suit la souris.
+    dragging: bool = false,
 
     /// Faut-il arrêter l'émulation ?
     pub fn busy(self: *const Ui) bool {
@@ -303,8 +327,7 @@ pub const Ui = struct {
             .son => {
                 add(buf, &n, (Item{ .mark = check(config.muted), .label = "Muet", .command = .mute }).withDetail("{s}", .{keys.get(.mute)}));
                 add(buf, &n, (Item{ .label = "Volume" }).withDetail("{d} %", .{config.volume}));
-                add(buf, &n, (Item{ .label = "  Moins fort", .command = .{ .volume = -volume_step } }).withDetail("{s}", .{keys.get(.volume_down)}));
-                add(buf, &n, (Item{ .label = "  Plus fort", .command = .{ .volume = volume_step } }).withDetail("{s}", .{keys.get(.volume_up)}));
+                add(buf, &n, .{ .label = "", .command = .{ .set_volume = config.volume }, .slider = config.volume });
             },
             .ecran => {
                 add(buf, &n, (Item{ .mark = check(config.fullscreen), .label = "Plein ecran", .command = .fullscreen }).withDetail("{s}", .{keys.get(.fullscreen)}));
@@ -329,17 +352,31 @@ pub const Ui = struct {
     }
 
     /// La souris a bougé : on suit l'entrée survolée, et, un menu étant
-    /// ouvert, survoler un autre titre ouvre celui-là.
-    pub fn mouseMove(self: *Ui, l: Layout, config: *const Config, x: f32, y: f32) void {
-        const open = self.open orelse return;
+    /// ouvert, survoler un autre titre ouvre celui-là. Pendant qu'on fait
+    /// glisser une barre, renvoie la nouvelle valeur à appliquer.
+    pub fn mouseMove(self: *Ui, l: Layout, config: *const Config, x: f32, y: f32) ?Command {
+        const open = self.open orelse return null;
+        if (self.dragging) {
+            var buf: [max_items]Item = undefined;
+            const list = self.items(open, config, &buf);
+            for (list, 0..) |item, i| if (item.slider != null)
+                return .{ .set_volume = sliderValue(l.sliderRect(open, list, i), x) };
+            return null;
+        }
         if (l.titleAt(x, y)) |menu| if (menu != open) {
             self.open = menu;
             self.hover = null;
-            return;
+            return null;
         };
         var buf: [max_items]Item = undefined;
         const list = self.items(open, config, &buf);
         self.hover = if (l.itemAt(open, list, x, y)) |i| (if (list[i].command != null) i else null) else null;
+        return null;
+    }
+
+    /// Bouton gauche relâché : une barre qu'on faisait glisser s'arrête.
+    pub fn mouseUp(self: *Ui) void {
+        self.dragging = false;
     }
 
     /// Clic gauche en (x, y). Renvoie la commande à exécuter, s'il y en a
@@ -361,9 +398,12 @@ pub const Ui = struct {
             return null;
         };
         const command = list[index].command orelse return null;
-        // Le volume se règle en plusieurs clics : le menu reste ouvert,
-        // et sa ligne « Volume » suit.
-        if (command == .volume) return command;
+        // Sur la barre : la valeur sous la souris, et elle suit tant que
+        // le bouton reste enfoncé. Le menu reste ouvert.
+        if (list[index].slider != null) {
+            self.dragging = true;
+            return .{ .set_volume = sliderValue(l.sliderRect(open, list, index), x) };
+        }
         self.open = null;
         self.hover = null;
         switch (command) {
@@ -381,6 +421,7 @@ pub const Ui = struct {
         self.open = null;
         self.hover = null;
         self.rebinding = null;
+        self.dragging = false;
         return true;
     }
 };
@@ -392,6 +433,7 @@ pub fn apply(command: Command, config: *Config) bool {
     switch (command) {
         .mute => config.muted = !config.muted,
         .volume => |delta| config.volume = @intCast(std.math.clamp(@as(i16, config.volume) + delta, 0, 100)),
+        .set_volume => |v| config.volume = @min(v, 100),
         .fullscreen => config.fullscreen = !config.fullscreen,
         .scale => |s| config.scale = s,
         .turbo => |s| config.turbo = s,
@@ -480,20 +522,34 @@ test "mouseDown : une ligne d'information ne fait rien et laisse le menu ouvert"
     try testing.expectEqual(Menu.son, ui.open.?);
 }
 
-test "mouseDown : Moins fort baisse le volume et laisse le menu ouvert" {
+test "sliderValue : bords, milieu, pas de 5, hors de la barre" {
+    const track: Rect = .{ .x = 100, .y = 0, .w = 200, .h = 4 };
+    try testing.expectEqual(@as(u8, 0), sliderValue(track, 100));
+    try testing.expectEqual(@as(u8, 50), sliderValue(track, 200));
+    try testing.expectEqual(@as(u8, 100), sliderValue(track, 300));
+    try testing.expectEqual(@as(u8, 35), sliderValue(track, 171)); // 35,5 %
+    try testing.expectEqual(@as(u8, 0), sliderValue(track, 20));
+    try testing.expectEqual(@as(u8, 100), sliderValue(track, 900));
+}
+
+test "barre du volume : cliquer choisit, glisser suit, relâcher arrête" {
     var ui: Ui = .{ .open = .son };
     var config: Config = .{};
     const l = layout(640, 600);
     var buf: [max_items]Item = undefined;
-    for (0..3) |_| {
-        const quieter = l.itemRect(.son, ui.items(.son, &config, &buf), 2);
-        const command = ui.mouseDown(l, &config, @floatFromInt(quieter.x + 2), @floatFromInt(quieter.y + 2)).?;
-        try testing.expect(apply(command, &config));
-        try testing.expectEqual(Menu.son, ui.open.?);
-    }
-    try testing.expectEqual(@as(u8, 70), config.volume);
-    try testing.expectEqualStrings("70 %", ui.items(.son, &config, &buf)[1].detail());
-    try testing.expectEqualStrings("-", ui.items(.son, &config, &buf)[2].detail());
+    const list = ui.items(.son, &config, &buf);
+    try testing.expectEqual(@as(?u8, 100), list[2].slider);
+    const track = l.sliderRect(.son, list, 2);
+    const y: f32 = @floatFromInt(track.y + 1);
+    const quarter: f32 = @floatFromInt(track.x + @divTrunc(track.w, 4));
+    const command = ui.mouseDown(l, &config, quarter, y).?;
+    try testing.expectEqual(Command{ .set_volume = 25 }, command);
+    try testing.expect(apply(command, &config));
+    try testing.expectEqual(Menu.son, ui.open.?);
+    // Glisser tout à gauche, même hors du menu : 0 %.
+    try testing.expectEqual(Command{ .set_volume = 0 }, ui.mouseMove(l, &config, 0, 500).?);
+    ui.mouseUp();
+    try testing.expectEqual(@as(?Command, null), ui.mouseMove(l, &config, 0, 500));
 }
 
 test "Touches : cliquer une action attend sa touche, Échap annule" {
@@ -516,11 +572,11 @@ test "mouseMove : survoler un autre titre change de menu ouvert" {
     const config: Config = .{};
     const l = layout(640, 600);
     const title = l.titleRect(.ecran);
-    ui.mouseMove(l, &config, @floatFromInt(title.x + 2), 5);
+    _ = ui.mouseMove(l, &config, @floatFromInt(title.x + 2), 5);
     try testing.expectEqual(Menu.ecran, ui.open.?);
     // Menu fermé : survoler ne l'ouvre pas.
     ui.open = null;
-    ui.mouseMove(l, &config, @floatFromInt(title.x + 2), 5);
+    _ = ui.mouseMove(l, &config, @floatFromInt(title.x + 2), 5);
     try testing.expectEqual(@as(?Menu, null), ui.open);
 }
 
