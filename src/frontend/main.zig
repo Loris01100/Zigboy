@@ -530,7 +530,8 @@ fn draw(renderer: *c.SDL_Renderer, texture: *c.SDL_Texture, ui: *const menu.Ui, 
         drawText(renderer, l, color, r.x + margin, r.y + margin, line);
         const detail = item.detail();
         const detail_x = r.x + r.w - margin - @as(i32, @intCast(detail.len)) * char;
-        drawText(renderer, l, colors.info, detail_x, r.y + margin, detail);
+        // Une valeur qui défile se lit comme le texte ; un raccourci est en gris.
+        drawText(renderer, l, if (item.cycle) colors.text else colors.info, detail_x, r.y + margin, detail);
     }
     _ = c.SDL_RenderPresent(renderer);
 }

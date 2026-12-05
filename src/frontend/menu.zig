@@ -15,8 +15,8 @@
 //! Tant qu'un menu est ouvert, qu'une touche est attendue (réassignation)
 //! ou que la pause est demandée, l'émulation s'arrête (`Ui.busy`).
 //!
-//! L'accéléré (`Ui.turbo`) se règle dans le menu Ecran : « Actif » l'allume
-//! ou l'éteint, et le mode choisit si la touche turbo doit être maintenue
+//! L'accéléré (`Ui.turbo`) se règle dans le menu Ecran : « Turbo » l'allume
+//! ou l'éteint, et « Touche turbo » choisit si la touche turbo doit être maintenue
 //! ou si un appui l'allume et un autre l'éteint (`Config.turbo_hold`).
 
 const std = @import("std");
@@ -242,6 +242,9 @@ pub const Item = struct {
     /// Une barre de 0 à 100 % remplie jusqu'à cette valeur, à la place du
     /// texte : cliquer ou glisser dessus choisit la valeur.
     slider: ?u8 = null,
+    /// Un réglage à plusieurs valeurs, affichée à droite : chaque clic
+    /// passe à la suivante (`command` y mène) et le menu reste ouvert.
+    cycle: bool = false,
 
     pub fn detail(self: *const Item) []const u8 {
         return self.detail_buf[0..self.detail_len];
@@ -261,8 +264,8 @@ pub const Item = struct {
     }
 };
 
-/// Le plus long menu (Ecran).
-pub const max_items = 18;
+/// Le plus long menu (Touches).
+pub const max_items = 14;
 
 /// Libellé de chaque action dans le menu Touches.
 pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
@@ -284,8 +287,19 @@ pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
 
 const scales = [_]u8{ 1, 2, 3, 4, 5, 6 };
 const turbo_speeds = [_]u8{ 0, 2, 4, 8 };
-const scale_labels = [_][]const u8{ "x1", "x2", "x3", "x4", "x5", "x6" };
 const turbo_labels = [_][]const u8{ "Au plus vite", "x2", "x4", "x8" };
+
+/// La valeur qui suit `current` dans `values`, en revenant au début après
+/// la dernière (ou la première si `current` n'y est pas).
+fn nextOf(values: []const u8, current: u8) u8 {
+    const i = std.mem.indexOfScalar(u8, values, current) orelse return values[0];
+    return values[(i + 1) % values.len];
+}
+
+fn turboLabel(speed: u8) []const u8 {
+    const i = std.mem.indexOfScalar(u8, &turbo_speeds, speed) orelse return "?";
+    return turbo_labels[i];
+}
 const palette_labels = std.EnumArray(Palette, []const u8).init(.{
     .gris = "Gris",
     .dmg = "Vert (DMG)",
@@ -341,16 +355,13 @@ pub const Ui = struct {
             },
             .ecran => {
                 add(buf, &n, (Item{ .mark = check(config.fullscreen), .label = "Plein ecran", .command = .fullscreen }).withDetail("{s}", .{keys.get(.fullscreen)}));
-                add(buf, &n, .{ .label = "Taille" });
-                for (scales, scale_labels) |s, label|
-                    add(buf, &n, .{ .mark = radio(config.scale == s), .label = label, .command = .{ .scale = s } });
-                add(buf, &n, (Item{ .label = "Turbo" }).withDetail("{s}", .{keys.get(.turbo)}));
-                add(buf, &n, .{ .mark = check(self.turbo), .label = "Actif", .command = .turbo_toggle });
-                add(buf, &n, .{ .mark = radio(config.turbo_hold), .label = "Maintenir la touche", .command = .{ .turbo_hold = true } });
-                add(buf, &n, .{ .mark = radio(!config.turbo_hold), .label = "Appui marche/arret", .command = .{ .turbo_hold = false } });
-                add(buf, &n, .{ .label = "Vitesse turbo" });
-                for (turbo_speeds, turbo_labels) |s, label|
-                    add(buf, &n, .{ .mark = radio(config.turbo == s), .label = label, .command = .{ .turbo = s } });
+                add(buf, &n, (Item{ .label = "Taille", .command = .{ .scale = nextOf(&scales, config.scale) }, .cycle = true })
+                    .withDetail("x{d}", .{config.scale}));
+                add(buf, &n, (Item{ .mark = check(self.turbo), .label = "Turbo", .command = .turbo_toggle }).withDetail("{s}", .{keys.get(.turbo)}));
+                add(buf, &n, (Item{ .label = "Touche turbo", .command = .{ .turbo_hold = !config.turbo_hold }, .cycle = true })
+                    .withDetail("{s}", .{if (config.turbo_hold) "Maintenir" else "Marche/arret"}));
+                add(buf, &n, (Item{ .label = "Vitesse turbo", .command = .{ .turbo = nextOf(&turbo_speeds, config.turbo) }, .cycle = true })
+                    .withDetail("{s}", .{turboLabel(config.turbo)}));
             },
             .palette => {
                 for (std.enums.values(Palette)) |p|
@@ -418,6 +429,8 @@ pub const Ui = struct {
             self.dragging = true;
             return .{ .set_volume = sliderValue(l.sliderRect(open, list, index), x) };
         }
+        // Une valeur qui défile : le menu reste ouvert pour cliquer encore.
+        if (list[index].cycle) return command;
         self.open = null;
         self.hover = null;
         switch (command) {
@@ -614,40 +627,51 @@ test "items : cases cochées selon les options" {
     try testing.expectEqualStrings("M", son[0].detail());
     try testing.expectEqualStrings("100 %", son[1].detail());
     const ecran = ui.items(.ecran, &config, &buf);
-    for (ecran) |item| if (item.command) |cmd| switch (cmd) {
-        .scale => |s| try testing.expectEqual(radio(s == 3), item.mark),
-        .turbo => |s| try testing.expectEqual(radio(s == 4), item.mark),
-        else => {},
-    };
+    try testing.expectEqualStrings("x3", ecran[1].detail());
+    try testing.expectEqualStrings("Maintenir", ecran[3].detail());
+    try testing.expectEqualStrings("x4", ecran[4].detail());
     for (std.enums.values(Menu)) |m| try testing.expect(ui.items(m, &config, &buf).len <= max_items);
 }
 
-test "Ecran : Actif allume et éteint l'accéléré, le mode change l'option" {
+test "Ecran : Turbo allume et éteint, les valeurs défilent à chaque clic" {
     var ui: Ui = .{ .open = .ecran };
-    var config: Config = .{};
+    var config: Config = .{ .scale = 5, .turbo = 4 };
     const l = layout(640, 600);
     var buf: [max_items]Item = undefined;
-    var list = ui.items(.ecran, &config, &buf);
-    const actif = for (list, 0..) |item, i| {
-        if (item.command != null and item.command.? == .turbo_toggle) break i;
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqual(Mark.unchecked, list[actif].mark);
-    var r = l.itemRect(.ecran, list, actif);
-    try testing.expectEqual(@as(?Command, null), ui.mouseDown(l, &config, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)));
+    const click = struct {
+        fn f(u: *Ui, lay: Layout, cfg: *Config, b: *[max_items]Item, index: usize) ?Command {
+            const r = lay.itemRect(.ecran, u.items(.ecran, cfg, b), index);
+            const cmd = u.mouseDown(lay, cfg, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)) orelse return null;
+            _ = apply(cmd, cfg);
+            return cmd;
+        }
+    }.f;
+
+    // Taille : x5, x6, puis retour à x1 ; le menu reste ouvert.
+    try testing.expectEqual(Command{ .scale = 6 }, click(&ui, l, &config, &buf, 1).?);
+    try testing.expectEqual(Menu.ecran, ui.open.?);
+    _ = click(&ui, l, &config, &buf, 1);
+    try testing.expectEqual(@as(u8, 1), config.scale);
+    try testing.expectEqualStrings("x1", ui.items(.ecran, &config, &buf)[1].detail());
+
+    // Touche turbo : maintenir <-> marche/arrêt.
+    _ = click(&ui, l, &config, &buf, 3);
+    try testing.expect(!config.turbo_hold);
+    try testing.expectEqualStrings("Marche/arret", ui.items(.ecran, &config, &buf)[3].detail());
+    _ = click(&ui, l, &config, &buf, 3);
+    try testing.expect(config.turbo_hold);
+
+    // Vitesse : x4, x8, au plus vite.
+    _ = click(&ui, l, &config, &buf, 4);
+    _ = click(&ui, l, &config, &buf, 4);
+    try testing.expectEqual(@as(u8, 0), config.turbo);
+    try testing.expectEqualStrings("Au plus vite", ui.items(.ecran, &config, &buf)[4].detail());
+
+    // Turbo : une case, le clic l'allume et ferme le menu.
+    try testing.expectEqual(@as(?Command, null), click(&ui, l, &config, &buf, 2));
     try testing.expect(ui.turbo);
     try testing.expect(!ui.busy());
-    try testing.expectEqual(Mark.checked, ui.items(.ecran, &config, &buf)[actif].mark);
-
-    // Le mode « appui » est l'entrée suivante après « maintenir ».
-    ui.open = .ecran;
-    list = ui.items(.ecran, &config, &buf);
-    try testing.expectEqual(Mark.selected, list[actif + 1].mark);
-    r = l.itemRect(.ecran, list, actif + 2);
-    const command = ui.mouseDown(l, &config, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)).?;
-    try testing.expectEqual(Command{ .turbo_hold = false }, command);
-    try testing.expect(apply(command, &config));
-    try testing.expect(!config.turbo_hold);
-    try testing.expect(!apply(command, &config));
+    try testing.expectEqual(Mark.checked, ui.items(.ecran, &config, &buf)[2].mark);
 }
 
 test "turboKey : maintien suit la touche, appui bascule à chaque appui" {
