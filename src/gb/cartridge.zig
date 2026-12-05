@@ -124,6 +124,8 @@ pub const Mbc1 = struct {
     /// Taille utile de `ram` (0 si la cartouche n'a pas de RAM).
     ram_size: usize,
     ram: [max_ram_size]u8 = @splat(0),
+    /// Vrai dès qu'une écriture atteint la RAM : la sauvegarde est à refaire.
+    ram_dirty: bool = false,
     ram_enabled: bool = false,
     bank1: u5 = 1,
     bank2: u2 = 0,
@@ -155,6 +157,7 @@ pub const Mbc1 = struct {
             0x6000...0x7FFF => self.mode = @truncate(value),
             0xA000...0xBFFF => if (self.ramIndex(addr)) |i| {
                 self.ram[i] = value;
+                self.ram_dirty = true;
             },
             else => {},
         }
@@ -208,6 +211,8 @@ pub const Mbc3 = struct {
     /// Taille utile de `ram` (0 si la cartouche n'a pas de RAM).
     ram_size: usize,
     ram: [max_ram_size]u8 = @splat(0),
+    /// Vrai dès qu'une écriture atteint la RAM : la sauvegarde est à refaire.
+    ram_dirty: bool = false,
     ram_enabled: bool = false,
     rom_bank: u7 = 1,
     /// Dernière valeur écrite en 0x4000..0x5FFF : banque RAM ou registre RTC.
@@ -243,7 +248,10 @@ pub const Mbc3 = struct {
             // Verrouillage de l'heure (latch) : pas d'horloge, rien à figer.
             0x6000...0x7FFF => {},
             0xA000...0xBFFF => if (self.ram_enabled and self.ram_select <= 0x03) {
-                if (self.ramIndex(addr)) |i| self.ram[i] = value;
+                if (self.ramIndex(addr)) |i| {
+                    self.ram[i] = value;
+                    self.ram_dirty = true;
+                }
                 // Une écriture dans un registre d'horloge est ignorée.
             },
             else => {},
@@ -295,6 +303,58 @@ pub const Cartridge = union(enum) {
             .rom_only => |*c| c.write(addr, value),
             .mbc1 => |*c| c.write(addr, value),
             .mbc3 => |*c| c.write(addr, value),
+        }
+    }
+
+    // --- Sauvegarde -------------------------------------------------------
+    // Le cœur ne touche pas au disque : le frontend lit `ram()` pour écrire
+    // le fichier .sav, et le relit avec `loadRam` au démarrage.
+
+    /// Vrai si la RAM est sur pile, donc à sauvegarder entre deux sessions.
+    /// 0x0F (MBC3+TIMER+BATTERY) n'a pas de RAM : `ram()` y est vide, la
+    /// pile ne sert qu'à l'horloge.
+    pub fn hasBattery(self: *const Cartridge) bool {
+        return switch (self.header().cartridge_type) {
+            0x03, 0x0F, 0x10, 0x13 => true,
+            else => false,
+        };
+    }
+
+    /// RAM externe, de la taille annoncée par l'en-tête (vide si absente).
+    pub fn ram(self: *const Cartridge) []const u8 {
+        return switch (self.*) {
+            .rom_only => &.{},
+            inline .mbc1, .mbc3 => |*c| c.ram[0..c.ram_size],
+        };
+    }
+
+    /// Recharge la RAM depuis une sauvegarde. Les octets en trop sont
+    /// ignorés : d'autres émulateurs ajoutent l'état de l'horloge à la fin
+    /// du fichier. Remet `ram_dirty` à faux : la RAM égale la sauvegarde.
+    pub fn loadRam(self: *Cartridge, bytes: []const u8) error{SaveTooSmall}!void {
+        switch (self.*) {
+            .rom_only => {},
+            inline .mbc1, .mbc3 => |*c| {
+                if (bytes.len < c.ram_size) return error.SaveTooSmall;
+                @memcpy(c.ram[0..c.ram_size], bytes[0..c.ram_size]);
+                c.ram_dirty = false;
+            },
+        }
+    }
+
+    /// Vrai si la RAM a été écrite depuis le dernier `clearRamDirty`.
+    pub fn ramDirty(self: *const Cartridge) bool {
+        return switch (self.*) {
+            .rom_only => false,
+            inline .mbc1, .mbc3 => |*c| c.ram_dirty,
+        };
+    }
+
+    /// À appeler par le frontend une fois la sauvegarde écrite.
+    pub fn clearRamDirty(self: *Cartridge) void {
+        switch (self.*) {
+            .rom_only => {},
+            inline .mbc1, .mbc3 => |*c| c.ram_dirty = false,
         }
     }
 
@@ -687,4 +747,139 @@ test "MBC3 sans RAM : 0xFF même activée, horloge lisible" {
     try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
     cart.write(0x4000, 0x08);
     try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
+}
+
+test "sauvegarde : hasBattery pour 0x03, 0x0F, 0x10 et 0x13" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { u8, bool }{
+        .{ 0x00, false }, .{ 0x01, false }, .{ 0x02, false }, .{ 0x03, true },
+        .{ 0x0F, true },  .{ 0x10, true },  .{ 0x11, false }, .{ 0x12, false },
+        .{ 0x13, true },
+    };
+    for (cases) |case| {
+        const rom = try fakeBankedRom(allocator, 4, case[0], 0x02);
+        defer allocator.free(rom);
+        const cart = try Cartridge.init(rom);
+        try std.testing.expectEqual(case[1], cart.hasBattery());
+    }
+}
+
+test "sauvegarde : ram() a la taille annoncée par l'en-tête" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { u8, u8, usize }{
+        .{ 0x00, 0x00, 0 },
+        .{ 0x03, 0x02, 8 * 1024 },
+        .{ 0x03, 0x03, 32 * 1024 },
+        .{ 0x13, 0x02, 8 * 1024 },
+        .{ 0x10, 0x03, 32 * 1024 },
+        .{ 0x0F, 0x03, 0 }, // pile pour l'horloge seulement
+    };
+    for (cases) |case| {
+        const rom = try fakeBankedRom(allocator, 4, case[0], case[1]);
+        defer allocator.free(rom);
+        const cart = try Cartridge.init(rom);
+        try std.testing.expectEqual(case[2], cart.ram().len);
+    }
+}
+
+test "sauvegarde : ram() reflète les écritures du jeu" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x13, 0x03);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0x4000, 2);
+    cart.write(0xA010, 0x5A);
+    try std.testing.expectEqual(@as(u8, 0x5A), cart.ram()[2 * ram_bank_size + 0x10]);
+}
+
+test "sauvegarde : ram_dirty suit les écritures dans la RAM" {
+    const allocator = std.testing.allocator;
+    for ([_]u8{ 0x03, 0x13 }) |cartridge_type| {
+        const rom = try fakeBankedRom(allocator, 4, cartridge_type, 0x03);
+        defer allocator.free(rom);
+        var cart = try Cartridge.init(rom);
+        try std.testing.expect(!cart.ramDirty());
+
+        // RAM désactivée : l'écriture est perdue, rien à sauvegarder.
+        cart.write(0xA000, 0x12);
+        try std.testing.expect(!cart.ramDirty());
+        // Registres du contrôleur et lectures : pas la RAM.
+        cart.write(0x0000, 0x0A);
+        cart.write(0x2000, 2);
+        cart.write(0x4000, 1);
+        _ = cart.read(0xA000);
+        try std.testing.expect(!cart.ramDirty());
+
+        cart.write(0xA000, 0x12);
+        try std.testing.expect(cart.ramDirty());
+        cart.clearRamDirty();
+        try std.testing.expect(!cart.ramDirty());
+        // Même valeur réécrite : chaque écriture compte.
+        cart.write(0xA000, 0x12);
+        try std.testing.expect(cart.ramDirty());
+    }
+}
+
+test "sauvegarde : ram_dirty ignore l'horloge et l'absence de RAM" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x10, 0x03);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0x4000, 0x08);
+    cart.write(0xA000, 0x12);
+    try std.testing.expect(!cart.ramDirty());
+
+    const rom_no_ram = try fakeBankedRom(allocator, 4, 0x0F, 0x00);
+    defer allocator.free(rom_no_ram);
+    var cart_no_ram = try Cartridge.init(rom_no_ram);
+    cart_no_ram.write(0x0000, 0x0A);
+    cart_no_ram.write(0xA000, 0x12);
+    try std.testing.expect(!cart_no_ram.ramDirty());
+}
+
+test "sauvegarde : loadRam recharge la RAM" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x03, 0x02); // 8 Kio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA000, 0x77);
+    try std.testing.expect(cart.ramDirty());
+
+    var save: [8 * 1024]u8 = undefined;
+    for (&save, 0..) |*b, i| b.* = @truncate(i);
+    try cart.loadRam(&save);
+    try std.testing.expectEqualSlices(u8, &save, cart.ram());
+    try std.testing.expect(!cart.ramDirty());
+    // Visible par le jeu.
+    try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA0FF));
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xBFFF));
+}
+
+test "sauvegarde : loadRam ignore le surplus, refuse un fichier trop court" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x13, 0x02); // 8 Kio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    // 8 Kio + 48 octets d'horloge ajoutés par d'autres émulateurs.
+    var save: [8 * 1024 + 48]u8 = @splat(0xAB);
+    try cart.loadRam(&save);
+    try std.testing.expectEqual(@as(usize, 8 * 1024), cart.ram().len);
+    try std.testing.expectEqual(@as(u8, 0xAB), cart.ram()[8 * 1024 - 1]);
+
+    // Trop court : erreur, RAM inchangée.
+    const short: [100]u8 = @splat(0x11);
+    try std.testing.expectError(error.SaveTooSmall, cart.loadRam(&short));
+    try std.testing.expectEqual(@as(u8, 0xAB), cart.ram()[0]);
+
+    // Sans RAM : rien à charger, aucune erreur.
+    const rom_only_buf = try allocator.create([32 * 1024]u8);
+    defer allocator.destroy(rom_only_buf);
+    var rom_only = try Cartridge.init(fakeRom(rom_only_buf, "TETRIS", 0x00));
+    try rom_only.loadRam(&.{});
+    try std.testing.expectEqual(@as(usize, 0), rom_only.ram().len);
 }
