@@ -303,7 +303,10 @@ fn run(
     var fps_start = deadline;
     var fps_frames: u32 = 0;
     var fps: f64 = 0;
+    // Dernier état connu de l'accéléré et de son mode, pour réagir quand
+    // ils changent (touche ou menu).
     var turbo = false;
+    var turbo_hold = live.options.turbo_hold;
     var frame_count: u64 = 0;
     while (true) {
         var event: c.SDL_Event = undefined;
@@ -358,14 +361,7 @@ fn run(
                         continue;
                     }
                     switch (action) {
-                        .turbo => {
-                            turbo = down;
-                            // L'échéance repart de maintenant : sinon,
-                            // restée loin dans le passé (ou calée sur
-                            // l'autre vitesse), elle ferait enchaîner des
-                            // images (ou se recaler) au hasard.
-                            deadline = c.SDL_GetTicksNS();
-                        },
+                        .turbo => ui.turbo = menu.turboKey(live.options.turbo_hold, ui.turbo, down),
                         .mute => if (down) {
                             _ = live.execute(.mute);
                         },
@@ -386,6 +382,21 @@ fn run(
                 },
                 else => {},
             }
+        }
+
+        // Changer de mode éteint l'accéléré : sinon, allumé en mode
+        // « appui », il resterait en marche jusqu'au prochain relâchement.
+        if (live.options.turbo_hold != turbo_hold) {
+            turbo_hold = live.options.turbo_hold;
+            ui.turbo = false;
+        }
+        if (ui.turbo != turbo) {
+            turbo = ui.turbo;
+            // L'échéance repart de maintenant : sinon, restée loin dans le
+            // passé (ou calée sur l'autre vitesse), elle ferait enchaîner
+            // des images (ou se recaler) au hasard.
+            deadline = c.SDL_GetTicksNS();
+            live.title_dirty = true;
         }
 
         // Menu ouvert, touche attendue ou pause : le jeu s'arrête, mais la
@@ -417,7 +428,7 @@ fn run(
         }
         if (live.title_dirty) {
             live.title_dirty = false;
-            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, running);
+            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, running, turbo);
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
@@ -431,8 +442,9 @@ fn run(
 /// Combien de temps le titre affiche le volume après un changement.
 const volume_shown_ns = 2 * ns_per_s;
 
-/// Titre de la fenêtre : le jeu, les FPS, puis l'état du son et la pause.
-fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, running: bool) void {
+/// Titre de la fenêtre : le jeu, les FPS, puis l'état du son, l'accéléré
+/// et la pause.
+fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, running: bool, turbo: bool) void {
     var volume_buf: [24]u8 = undefined;
     const sound = if (options.muted)
         " - muet"
@@ -441,10 +453,11 @@ fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const 
     else
         "";
     var buf: [160]u8 = undefined;
-    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}", .{
+    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}{s}", .{
         title,
         fps,
         sound,
+        if (turbo) " - turbo" else "",
         if (running) "" else " - pause",
     }, 0) catch return;
     _ = c.SDL_SetWindowTitle(window, t);

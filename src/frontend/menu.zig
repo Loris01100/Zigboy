@@ -14,6 +14,10 @@
 //!
 //! Tant qu'un menu est ouvert, qu'une touche est attendue (réassignation)
 //! ou que la pause est demandée, l'émulation s'arrête (`Ui.busy`).
+//!
+//! L'accéléré (`Ui.turbo`) se règle dans le menu Ecran : « Actif » l'allume
+//! ou l'éteint, et le mode choisit si la touche turbo doit être maintenue
+//! ou si un appui l'allume et un autre l'éteint (`Config.turbo_hold`).
 
 const std = @import("std");
 const config_mod = @import("config.zig");
@@ -198,6 +202,10 @@ pub const Command = union(enum) {
     fullscreen,
     scale: u8,
     turbo: u8,
+    /// Allume ou éteint l'accéléré (traité par `Ui.mouseDown`).
+    turbo_toggle,
+    /// Mode de la touche turbo : maintenir (true) ou appui marche/arrêt.
+    turbo_hold: bool,
     palette: Palette,
     /// Attendre une touche pour cette action.
     rebind: Action,
@@ -253,8 +261,8 @@ pub const Item = struct {
     }
 };
 
-/// Le plus long menu (Touches, Ecran).
-pub const max_items = 16;
+/// Le plus long menu (Ecran).
+pub const max_items = 18;
 
 /// Libellé de chaque action dans le menu Touches.
 pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
@@ -303,6 +311,8 @@ pub const Ui = struct {
     paused: bool = false,
     /// Le bouton de la souris est tenu sur une barre : elle suit la souris.
     dragging: bool = false,
+    /// L'accéléré est en marche.
+    turbo: bool = false,
 
     /// Faut-il arrêter l'émulation ?
     pub fn busy(self: *const Ui) bool {
@@ -334,7 +344,11 @@ pub const Ui = struct {
                 add(buf, &n, .{ .label = "Taille" });
                 for (scales, scale_labels) |s, label|
                     add(buf, &n, .{ .mark = radio(config.scale == s), .label = label, .command = .{ .scale = s } });
-                add(buf, &n, (Item{ .label = "Turbo (maintenir)" }).withDetail("{s}", .{keys.get(.turbo)}));
+                add(buf, &n, (Item{ .label = "Turbo" }).withDetail("{s}", .{keys.get(.turbo)}));
+                add(buf, &n, .{ .mark = check(self.turbo), .label = "Actif", .command = .turbo_toggle });
+                add(buf, &n, .{ .mark = radio(config.turbo_hold), .label = "Maintenir la touche", .command = .{ .turbo_hold = true } });
+                add(buf, &n, .{ .mark = radio(!config.turbo_hold), .label = "Appui marche/arret", .command = .{ .turbo_hold = false } });
+                add(buf, &n, .{ .label = "Vitesse turbo" });
                 for (turbo_speeds, turbo_labels) |s, label|
                     add(buf, &n, .{ .mark = radio(config.turbo == s), .label = label, .command = .{ .turbo = s } });
             },
@@ -408,6 +422,7 @@ pub const Ui = struct {
         self.hover = null;
         switch (command) {
             .pause => self.paused = !self.paused,
+            .turbo_toggle => self.turbo = !self.turbo,
             .rebind => |action| self.rebinding = action,
             else => return command,
         }
@@ -426,6 +441,14 @@ pub const Ui = struct {
     }
 };
 
+/// L'état de l'accéléré après un appui (`down`) ou un relâchement de la
+/// touche turbo. Mode maintien (`hold`) : actif tant qu'elle est enfoncée.
+/// Mode appui : chaque appui inverse l'état, le relâchement ne change rien.
+pub fn turboKey(hold: bool, on: bool, down: bool) bool {
+    if (hold) return down;
+    return if (down) !on else on;
+}
+
 /// Applique aux options une commande qui les concerne. Renvoie true si
 /// elles ont changé (il faut alors les appliquer et les enregistrer).
 pub fn apply(command: Command, config: *Config) bool {
@@ -437,12 +460,14 @@ pub fn apply(command: Command, config: *Config) bool {
         .fullscreen => config.fullscreen = !config.fullscreen,
         .scale => |s| config.scale = s,
         .turbo => |s| config.turbo = s,
+        .turbo_hold => |hold| config.turbo_hold = hold,
         .palette => |p| config.palette = p,
-        .quit, .pause, .rebind => {},
+        .quit, .pause, .turbo_toggle, .rebind => {},
     }
     return config.volume != before.volume or config.muted != before.muted or
         config.fullscreen != before.fullscreen or config.scale != before.scale or
-        config.turbo != before.turbo or config.palette != before.palette;
+        config.turbo != before.turbo or config.turbo_hold != before.turbo_hold or
+        config.palette != before.palette;
 }
 
 const testing = std.testing;
@@ -595,6 +620,50 @@ test "items : cases cochées selon les options" {
         else => {},
     };
     for (std.enums.values(Menu)) |m| try testing.expect(ui.items(m, &config, &buf).len <= max_items);
+}
+
+test "Ecran : Actif allume et éteint l'accéléré, le mode change l'option" {
+    var ui: Ui = .{ .open = .ecran };
+    var config: Config = .{};
+    const l = layout(640, 600);
+    var buf: [max_items]Item = undefined;
+    var list = ui.items(.ecran, &config, &buf);
+    const actif = for (list, 0..) |item, i| {
+        if (item.command != null and item.command.? == .turbo_toggle) break i;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(Mark.unchecked, list[actif].mark);
+    var r = l.itemRect(.ecran, list, actif);
+    try testing.expectEqual(@as(?Command, null), ui.mouseDown(l, &config, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)));
+    try testing.expect(ui.turbo);
+    try testing.expect(!ui.busy());
+    try testing.expectEqual(Mark.checked, ui.items(.ecran, &config, &buf)[actif].mark);
+
+    // Le mode « appui » est l'entrée suivante après « maintenir ».
+    ui.open = .ecran;
+    list = ui.items(.ecran, &config, &buf);
+    try testing.expectEqual(Mark.selected, list[actif + 1].mark);
+    r = l.itemRect(.ecran, list, actif + 2);
+    const command = ui.mouseDown(l, &config, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)).?;
+    try testing.expectEqual(Command{ .turbo_hold = false }, command);
+    try testing.expect(apply(command, &config));
+    try testing.expect(!config.turbo_hold);
+    try testing.expect(!apply(command, &config));
+}
+
+test "turboKey : maintien suit la touche, appui bascule à chaque appui" {
+    // Maintien : enfoncer allume, relâcher éteint.
+    try testing.expect(turboKey(true, false, true));
+    try testing.expect(!turboKey(true, true, false));
+    // Appui : un appui allume, le relâchement le laisse allumé...
+    var on = turboKey(false, false, true);
+    try testing.expect(on);
+    on = turboKey(false, on, false);
+    try testing.expect(on);
+    // ... un second appui éteint, et le relâchement le laisse éteint.
+    on = turboKey(false, on, true);
+    try testing.expect(!on);
+    on = turboKey(false, on, false);
+    try testing.expect(!on);
 }
 
 test "apply : le volume reste entre 0 et 100" {

@@ -32,7 +32,7 @@ pub fn nextDeadline(deadline: u64, now: u64, step: u64) u64 {
     return next;
 }
 
-/// Accélération (Tab maintenu) à la vitesse `speed` (option
+/// Accélération (touche turbo) à la vitesse `speed` (option
 /// `affichage.turbo`) : ×`speed`, ou au plus vite si 0.
 pub const Turbo = struct {
     speed: u8,

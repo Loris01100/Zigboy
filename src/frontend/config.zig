@@ -31,6 +31,9 @@ pub const Config = struct {
     fullscreen: bool = false,
     /// Vitesse de l'accéléré : 0 pour « au plus vite », sinon ×2 à ×20.
     turbo: u8 = 0,
+    /// true : l'accéléré dure tant que la touche est maintenue ; false :
+    /// un appui l'active, un autre le désactive.
+    turbo_hold: bool = true,
     palette: palette.Palette = .gris,
     /// Les couleurs de la palette `perso`.
     custom: palette.Colors = .{ palette.rgb(0xE0F8D0), palette.rgb(0x88C070), palette.rgb(0x346856), palette.rgb(0x081820) },
@@ -99,13 +102,16 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
         \\plein_ecran = {s}
         \\# Vitesse de l'accéléré : 0 pour « au plus vite », ou de 2 à 20 (×2 à ×20).
         \\turbo = {d}
+        \\# oui : maintenir la touche turbo accélère ; non : un appui active
+        \\# l'accéléré, un autre appui le désactive.
+        \\turbo_maintenir = {s}
         \\
         \\[palette]
         \\# gris, dmg (vert du premier Game Boy), pocket, ou perso.
         \\nom = {s}
         \\# Les couleurs de perso, de la plus claire à la plus foncée (RRGGBB).
         \\perso =
-    , .{ config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, @tagName(config.palette) });
+    , .{ config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, yes_no(config.turbo_hold), @tagName(config.palette) });
     for (config.custom) |color| try w.print(" {X:0>2}{X:0>2}{X:0>2}", .{ color[0], color[1], color[2] });
     try w.writeAll(
         \\
@@ -118,7 +124,7 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
     );
     for (config.key_names.values, key_options.values, 0..) |name, option, i| {
         if (std.EnumArray(Action, []const u8).Indexer.keyForIndex(i) == .turbo)
-            try w.writeAll("# Raccourcis de l'émulateur. Maintenir turbo accélère ;\n# maintenir volume_moins ou volume_plus fait défiler le volume.\n");
+            try w.writeAll("# Raccourcis de l'émulateur. Turbo accélère (voir turbo_maintenir) ;\n# maintenir volume_moins ou volume_plus fait défiler le volume.\n");
         try w.print("{s} = {s}\n", .{ option, name });
     }
 }
@@ -208,6 +214,8 @@ fn setOption(config: *Config, section: Section, key: []const u8, value: []const 
             const speed = parseRange(value, 0, 20) orelse return "turbo : 0, ou un nombre de 2 à 20";
             if (speed == 1) return "turbo : 0, ou un nombre de 2 à 20";
             config.turbo = speed;
+        } else if (eql(u8, key, "turbo_maintenir")) {
+            config.turbo_hold = parseBool(value) orelse return "turbo_maintenir : oui ou non";
         } else return "option inconnue dans [affichage]",
 
         .palette => if (eql(u8, key, "nom")) {
@@ -256,6 +264,7 @@ fn expectConfigEqual(expected: Config, actual: Config) !void {
     try testing.expectEqual(expected.scale, actual.scale);
     try testing.expectEqual(expected.fullscreen, actual.fullscreen);
     try testing.expectEqual(expected.turbo, actual.turbo);
+    try testing.expectEqual(expected.turbo_hold, actual.turbo_hold);
     try testing.expectEqual(expected.palette, actual.palette);
     try testing.expectEqual(expected.custom, actual.custom);
     for (expected.key_names.values, actual.key_names.values) |e, a| try testing.expectEqualStrings(e, a);
@@ -282,6 +291,7 @@ test "write : chaque option modifiée se relit à l'identique" {
         .scale = 9,
         .fullscreen = true,
         .turbo = 16,
+        .turbo_hold = false,
         .palette = .pocket,
         .custom = .{ palette.rgb(0x010203), palette.rgb(0xA0B0C0), palette.rgb(0xFFFFFF), palette.rgb(0) },
     };
@@ -305,7 +315,7 @@ test "parse : options modifiées, espaces et fins de ligne Windows" {
     var warnings: Warnings = .{};
     const config = parse(
         "[son]\r\n  volume=35 \r\nmuet = OUI\r\n" ++
-            "[ affichage ]\nechelle = 3\nplein_ecran = 1\nturbo = 4\n" ++
+            "[ affichage ]\nechelle = 3\nplein_ecran = 1\nturbo = 4\nturbo_maintenir = non\n" ++
             "[palette]\nnom = perso\nperso = #000000, 111111 222222 FFFFFF\n" ++
             "[touches]\na = Space\nturbo = Left Shift\n",
         &warnings,
@@ -316,6 +326,7 @@ test "parse : options modifiées, espaces et fins de ligne Windows" {
     try testing.expectEqual(@as(u8, 3), config.scale);
     try testing.expect(config.fullscreen);
     try testing.expectEqual(@as(u8, 4), config.turbo);
+    try testing.expect(!config.turbo_hold);
     try testing.expectEqual(palette.Palette.perso, config.palette);
     try testing.expectEqual(palette.rgb(0x111111), config.custom[1]);
     try testing.expectEqual(palette.rgb(0xFFFFFF), config.custom[3]);
