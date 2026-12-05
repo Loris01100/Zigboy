@@ -1,4 +1,5 @@
-//! Harnais pour les ROMs de test de Blargg (cpu_instrs, instr_timing).
+//! Harnais pour les ROMs de test de Blargg (cpu_instrs, instr_timing,
+//! dmg_sound).
 //!
 //! Chaque ROM écrit son résultat en texte sur le port série. `runBlargg`
 //! exécute la ROM jusqu'à lire `Passed` ou `Failed` dans ce texte, ou
@@ -110,4 +111,89 @@ test "cpu_instrs (ROM complète)" {
 }
 test "instr_timing" {
     try runBlargg(rom_dir ++ "instr_timing/instr_timing.gb");
+}
+
+// --- dmg_sound -------------------------------------------------------------
+//
+// Ces ROMs n'écrivent rien sur le port série : leur résultat est dans la
+// RAM de la cartouche. $A001..$A003 valent DE B0 61 (signature) une fois
+// le test lancé ; $A000 vaut 0x80 tant qu'il tourne, puis son code de
+// sortie (0 = réussi). Le texte affiché suit en $A004, terminé par 0.
+
+fn runBlarggMemory(path: []const u8) !void {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const rom = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (build_options.require_test_roms) {
+                std.debug.print("ROM introuvable : {s}\n", .{path});
+                return err;
+            }
+            return error.SkipZigTest;
+        },
+        else => return err,
+    };
+    defer allocator.free(rom);
+
+    const gameboy = try allocator.create(gb.GameBoy);
+    defer allocator.destroy(gameboy);
+    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
+    const ram = gameboy.bus.cart.ram();
+
+    var cycles: u64 = 0;
+    var next_check: u64 = 0;
+    const outcome: Outcome = while (cycles < max_cycles) {
+        cycles += gameboy.step() catch |err| {
+            std.debug.print("PC={X:0>4} : {s}\n", .{ gameboy.cpu.pc, @errorName(err) });
+            break .cpu_error;
+        };
+        // Lire la RAM à chaque instruction coûterait cher : toutes les
+        // ~10 ms émulées suffisent.
+        if (cycles < next_check) continue;
+        next_check = cycles + 10_000;
+        if (!std.mem.eql(u8, ram[1..4], &.{ 0xDE, 0xB0, 0x61 }) or ram[0] == 0x80) continue;
+        break if (ram[0] == 0) .passed else .failed;
+    } else .timeout;
+
+    if (outcome == .passed) return;
+    const text = std.mem.sliceTo(ram[4..], 0);
+    std.debug.print(
+        "\n{s} : {s} après {d} M-cycles, code {d}, texte :\n{s}\n",
+        .{ path, @tagName(outcome), cycles, ram[0], text },
+    );
+    return error.BlarggFailed;
+}
+
+// 09, 10 et 12 sont laissées de côté : elles lisent, écrivent ou
+// re-déclenchent la RAM d'onde pendant que le canal 3 joue, et le résultat
+// dépend du cycle d'horloge exact de l'accès dans l'instruction. Notre CPU
+// exécute une instruction d'un bloc, puis fait avancer l'APU.
+
+test "dmg_sound 01-registers" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/01-registers.gb");
+}
+test "dmg_sound 02-len ctr" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/02-len ctr.gb");
+}
+test "dmg_sound 03-trigger" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/03-trigger.gb");
+}
+test "dmg_sound 04-sweep" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/04-sweep.gb");
+}
+test "dmg_sound 05-sweep details" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/05-sweep details.gb");
+}
+test "dmg_sound 06-overflow on trigger" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/06-overflow on trigger.gb");
+}
+test "dmg_sound 07-len sweep period sync" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/07-len sweep period sync.gb");
+}
+test "dmg_sound 08-len ctr during power" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/08-len ctr during power.gb");
+}
+test "dmg_sound 11-regs after power" {
+    try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/11-regs after power.gb");
 }

@@ -7,7 +7,7 @@
 //!   0xE000..0xFDFF  echo RAM (miroir de 0xC000..0xDDFF)
 //!   0xFE00..0xFE9F  OAM
 //!   0xFEA0..0xFEFF  zone inutilisable
-//!   0xFF00..0xFF7F  registres d'E/S
+//!   0xFF00..0xFF7F  registres d'E/S (son : 0xFF10..0xFF3F, voir apu.zig)
 //!   0xFF80..0xFFFE  HRAM
 //!   0xFFFF          IE (interrupt enable)
 
@@ -20,6 +20,7 @@ const Joypad = joypad_mod.Joypad;
 const Button = joypad_mod.Button;
 const ppu_mod = @import("ppu.zig");
 const Ppu = ppu_mod.Ppu;
+const Apu = @import("apu.zig").Apu;
 
 /// Les 5 sources d'interruption, numérotées par leur bit dans IE et IF.
 /// Le numéro donne aussi la priorité (0 = la plus prioritaire)
@@ -56,6 +57,8 @@ pub const Bus = struct {
     timer: Timer = .{},
     /// PPU : VRAM, OAM et registres 0xFF40..0xFF4B.
     ppu: Ppu = .{},
+    /// APU : le son, registres 0xFF10..0xFF26 et RAM d'onde 0xFF30..0xFF3F.
+    apu: Apu = .{},
     /// Imite l'émulateur qui a produit les journaux de Gameboy Doctor
     /// (tests/doctor.zig), au prix de deux écarts avec le vrai matériel :
     /// LY (0xFF44) vaut toujours 0x90, et IF (0xFF0F) se lit sans
@@ -101,10 +104,17 @@ pub const Bus = struct {
         }
     }
 
-    /// Fait avancer les composants (timer, PPU) de `m_cycles` M-cycles.
-    /// À appeler après chaque `Cpu.step`.
+    /// Fait avancer les composants (timer, PPU, APU) de `m_cycles`
+    /// M-cycles. À appeler après chaque `Cpu.step`.
     pub fn tick(self: *Bus, m_cycles: u8) void {
+        const div_before = self.timer.counter;
         if (self.timer.tick(m_cycles)) self.requestInterrupt(.timer);
+        // Séquenceur de trames de l'APU : un pas à chaque front descendant
+        // du bit 4 de DIV (bit 12 du compteur), soit chaque fois que le
+        // compteur passe un multiple de 0x2000 (512 Hz).
+        const edges = ((self.timer.counter >> 13) -% (div_before >> 13)) & 0x07;
+        for (0..edges) |_| self.apu.clockFrameSequencer();
+        self.apu.tick(m_cycles);
         // 4 dots (cycles d'horloge) par M-cycle.
         self.requestPpuInterrupts(self.ppu.tick(@as(u16, m_cycles) * 4));
     }
@@ -135,6 +145,7 @@ pub const Bus = struct {
             0xFF04...0xFF07 => self.timer.read(addr),
             // Les bits 5 à 7 de IF n'existent pas et se lisent à 1.
             0xFF0F => if (self.doctor_mode) self.if_ else self.if_ | 0xE0,
+            0xFF10...0xFF3F => self.apu.read(addr),
             0xFF44 => if (self.doctor_mode) 0x90 else self.ppu.read(addr),
             0xFF40...0xFF43, 0xFF45...0xFF4B => self.ppu.read(addr),
             else => self.unimplementedRead(),
@@ -160,8 +171,14 @@ pub const Bus = struct {
                     self.sc &= 0x7F;
                 }
             },
-            0xFF04...0xFF07 => if (self.timer.write(addr, value)) self.requestInterrupt(.timer),
+            0xFF04...0xFF07 => {
+                // Remettre DIV à 0 quand son bit 4 vaut 1 est aussi un
+                // front descendant pour le séquenceur de l'APU.
+                if (addr == 0xFF04 and self.timer.counter & 0x1000 != 0) self.apu.clockFrameSequencer();
+                if (self.timer.write(addr, value)) self.requestInterrupt(.timer);
+            },
             0xFF0F => self.if_ = value & 0x1F,
+            0xFF10...0xFF3F => self.apu.write(addr, value),
             0xFF46 => self.oamDma(value),
             0xFF40...0xFF45, 0xFF47...0xFF4B => self.requestPpuInterrupts(self.ppu.write(addr, value)),
             else => self.unimplemented_io_accesses += 1,
@@ -458,4 +475,37 @@ test "PPU : STAT LYC via le bus -> IF bit 1" {
     bus.write(0xFF45, 2);
     try std.testing.expectEqual(Interrupt.lcd_stat.mask(), bus.if_);
     try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "APU : le séquenceur avance tous les 2048 M-cycles, au rythme de DIV" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+
+    bus.timer.counter = 0;
+    bus.write(0xFF26, 0x00);
+    bus.write(0xFF26, 0x80); // séquenceur au pas 0
+    bus.write(0xFF12, 0xF0);
+    bus.write(0xFF11, 0x3F); // longueur 1
+    bus.write(0xFF14, 0xC0);
+    try std.testing.expectEqual(@as(u8, 0xF1), bus.read(0xFF26));
+    // Premier front descendant du bit 12 : compteur à 0x2000.
+    for (0..2047) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0xF1), bus.read(0xFF26));
+    bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0xF0), bus.read(0xFF26));
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "APU : remettre DIV à 0 avec son bit 4 à 1 fait avancer le séquenceur" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+
+    bus.write(0xFF26, 0x00);
+    bus.write(0xFF26, 0x80);
+    bus.timer.counter = 0x0FFC; // bit 12 à 0 : rien
+    bus.write(0xFF04, 0);
+    try std.testing.expectEqual(@as(u3, 0), bus.apu.frame_step);
+    bus.timer.counter = 0x1000; // bit 12 à 1 : un pas
+    bus.write(0xFF04, 0);
+    try std.testing.expectEqual(@as(u3, 1), bus.apu.frame_step);
 }

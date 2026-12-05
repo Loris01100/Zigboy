@@ -10,6 +10,10 @@
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
 //! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
 //!
+//! Son : après chaque image, les échantillons produits par l'APU sont
+//! poussés dans un flux audio SDL à 48 kHz (audio.zig). Sans périphérique
+//! audio, le jeu tourne muet.
+//!
 //! Seul cet exécutable dépend de SDL (`c`, les en-têtes traduits par
 //! translate-c) ; le cœur `gb` reste sans dépendance.
 
@@ -20,6 +24,7 @@ const palette = @import("palette.zig");
 const keymap = @import("keymap.zig");
 const pacing = @import("pacing.zig");
 const save = @import("save.zig");
+const audio = @import("audio.zig");
 
 // keymap.zig recopie les codes SDL pour rester testable sans SDL :
 // on vérifie ici qu'ils n'ont pas dérivé.
@@ -154,6 +159,9 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
     // les images, pas la fréquence de l'écran (60, 144 Hz…).
     _ = c.SDL_SetRenderVSync(renderer, 0);
 
+    const audio_stream = openAudio(&gameboy.bus.apu);
+    defer if (audio_stream) |stream| c.SDL_DestroyAudioStream(stream);
+
     var pixels: palette.Pixels = undefined;
     var deadline = c.SDL_GetTicksNS();
     var fps_start = deadline;
@@ -187,6 +195,7 @@ fn run(gameboy: *gb.GameBoy, title: []const u8, saver: ?*Saver) !void {
 
         try runFrame(gameboy);
         frame_count += 1;
+        if (audio_stream) |stream| pushAudio(stream, &gameboy.bus.apu, turbo);
         if (saver) |s| if (s.auto.update(s.cart, c.SDL_GetTicksNS())) s.write();
 
         if (!turbo or frame_count % pacing.turbo_present_every == 0) {
@@ -233,6 +242,46 @@ fn runFrame(gameboy: *gb.GameBoy) !void {
             return err;
         };
     }
+}
+
+/// Ouvre la sortie son et demande à l'APU d'y produire ses échantillons.
+/// En cas d'échec, `null` : le jeu tourne muet.
+fn openAudio(apu: *gb.Apu) ?*c.SDL_AudioStream {
+    if (!c.SDL_InitSubSystem(c.SDL_INIT_AUDIO)) {
+        std.debug.print("pas de son : SDL_InitSubSystem : {s}\n", .{c.SDL_GetError()});
+        return null;
+    }
+    const spec: c.SDL_AudioSpec = .{
+        .format = c.SDL_AUDIO_F32,
+        .channels = audio.channels,
+        .freq = audio.sample_rate,
+    };
+    const stream = c.SDL_OpenAudioDeviceStream(c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null) orelse {
+        std.debug.print("pas de son : SDL_OpenAudioDeviceStream : {s}\n", .{c.SDL_GetError()});
+        return null;
+    };
+    // Quatre canaux à fond atteignent ±1 (un peu plus avec le filtre
+    // passe-haut) : on garde de la marge contre l'écrêtage.
+    _ = c.SDL_SetAudioStreamGain(stream, audio.gain);
+    // Le flux s'ouvre en pause.
+    _ = c.SDL_ResumeAudioStreamDevice(stream);
+    apu.setSampleRate(audio.sample_rate);
+    return stream;
+}
+
+/// Pousse les échantillons de l'image qui vient d'être émulée (voir
+/// audio.zig pour la réserve et les cas où ils sont jetés).
+fn pushAudio(stream: *c.SDL_AudioStream, apu: *gb.Apu, turbo: bool) void {
+    defer apu.clearSamples();
+    if (turbo) return;
+    const queued_bytes: usize = @intCast(@max(0, c.SDL_GetAudioStreamQueued(stream)));
+    switch (audio.plan(queued_bytes / audio.bytes_per_frame)) {
+        .drop => return,
+        .reserve_then_push => _ = c.SDL_PutAudioStreamData(stream, &audio.silence, @sizeOf(@TypeOf(audio.silence))),
+        .push => {},
+    }
+    const samples = apu.samples();
+    _ = c.SDL_PutAudioStreamData(stream, samples.ptr, @intCast(samples.len * @sizeOf(f32)));
 }
 
 fn sdlError(what: []const u8) error{Sdl} {

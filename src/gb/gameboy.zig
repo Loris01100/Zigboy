@@ -20,13 +20,15 @@ pub const timer = @import("timer.zig");
 pub const Timer = timer.Timer;
 pub const ppu = @import("ppu.zig");
 pub const Ppu = ppu.Ppu;
+pub const apu = @import("apu.zig");
+pub const Apu = apu.Apu;
 pub const joypad = @import("joypad.zig");
 pub const Joypad = joypad.Joypad;
 pub const ppm = @import("ppm.zig");
 pub const writePpm = ppm.writePpm;
 
 /// La machine complète : le CPU et le bus, qui porte la mémoire et les
-/// périphériques (timer sur 0xFF04..0xFF07, PPU, port série, IF/IE...).
+/// périphériques (timer sur 0xFF04..0xFF07, PPU, APU, port série, IF/IE...).
 ///
 /// Le bus pèse plusieurs dizaines de Kio : allouer le `GameBoy` sur le
 /// tas (ou en global) plutôt que sur une petite pile.

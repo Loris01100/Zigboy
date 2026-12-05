@@ -5,4 +5,5 @@ test {
     _ = @import("keymap.zig");
     _ = @import("pacing.zig");
     _ = @import("save.zig");
+    _ = @import("audio.zig");
 }

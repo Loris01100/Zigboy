@@ -71,7 +71,7 @@ const new_game = intro ++
     \\hold down; wait 100; rel down; wait 20
     \\hold left; wait 70; rel left; wait 20
     \\hold down; wait 40; rel down; wait 140
-    \\check bourg-palette DC3BB532A1B0748D
+    \\check bourg-palette BDFB86DDBA1FA630
 ;
 
 test "Pokémon Rouge : intro, nouvelle partie, sortie dans Bourg Palette" {
