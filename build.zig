@@ -114,6 +114,26 @@ pub fn build(b: *std.Build) void {
     const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 à la référence");
     acid2_step.dependOn(&acid2_cmd.step);
 
+    // zig build mooneye : ROMs mooneye emulator-only/mbc1 (tests/mooneye.zig),
+    // aussi dans `zig build test`. Mêmes règles que Blargg pour les ROMs.
+    const mooneye_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/mooneye.zig"),
+            .target = target,
+            .optimize = safe_optimize,
+            .imports = &.{
+                .{ .name = "gb", .module = gb_safe },
+                .{ .name = "build_options", .module = test_rom_options.createModule() },
+            },
+        }),
+    });
+    const mooneye_cmd = b.addRunArtifact(mooneye_tests);
+    mooneye_cmd.setCwd(b.path("."));
+    mooneye_cmd.has_side_effects = true;
+    test_step.dependOn(&mooneye_cmd.step);
+    const mooneye_step = b.step("mooneye", "Lance les ROMs de test mooneye (MBC1)");
+    mooneye_step.dependOn(&mooneye_cmd.step);
+
     // zig build tetris : parties de Tetris rejouées (tests/tetris.zig).
     // ROM dans roms/ (non libre) : test sauté si elle manque, même avec
     // -Drequire-test-roms, puisque la CI ne l'aura jamais.

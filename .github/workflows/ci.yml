@@ -35,5 +35,13 @@ jobs:
           curl -fsSL -o test-roms/dmg-acid2/dmg-acid2.gb https://github.com/mattcurrie/dmg-acid2/releases/download/v1.0/dmg-acid2.gb
           curl -fsSL -o test-roms/dmg-acid2/reference-dmg.png https://raw.githubusercontent.com/mattcurrie/dmg-acid2/v1.0/img/reference-dmg.png
 
+      # mooneye : ROMs compilées publiées par l'auteur, version figée.
+      - name: mooneye
+        shell: bash
+        run: |
+          curl -fsSL -o mts.tar.gz https://gekkio.fi/files/mooneye-test-suite/mts-20240926-1737-443f6e1/mts-20240926-1737-443f6e1.tar.gz
+          tar -xzf mts.tar.gz -C test-roms
+          mv test-roms/mts-20240926-1737-443f6e1 test-roms/mooneye
+
       - name: Tests
         run: zig build test -Drequire-test-roms --summary all

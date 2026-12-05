@@ -1,0 +1,109 @@
+//! Harnais pour les ROMs de test mooneye (emulator-only/mbc1).
+//!
+//! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
+//! moment, B, C, D, E, H, L valent 3, 5, 8, 13, 21, 34 (Fibonacci) si le
+//! test a réussi, 0x42 partout s'il a échoué. `runMooneye` exécute la ROM
+//! jusqu'à ce LD B,B ou jusqu'à `max_cycles`. Un bloc `test` par ROM.
+//!
+//! Les ROMs vivent dans test-roms/mooneye (ignoré par git) : archive
+//! mts-20240926-1737-443f6e1 de https://gekkio.fi/files/mooneye-test-suite/,
+//! extraite et renommée. Si une ROM manque, son test est sauté, sauf avec
+//! `-Drequire-test-roms` (CI) : là, une ROM manquante est une erreur.
+
+const std = @import("std");
+const gb = @import("gb");
+const build_options = @import("build_options");
+
+const rom_dir = "test-roms/mooneye/";
+
+/// Délai maximal en M-cycles (~1,05 million par seconde émulée). Les ROMs
+/// mbc1 finissent en bien moins d'une seconde émulée.
+const max_cycles: u64 = 50_000_000;
+
+/// Opcode de LD B,B, le « point d'arrêt » des ROMs mooneye.
+const ld_b_b = 0x40;
+
+const Outcome = enum { passed, failed, timeout, cpu_error };
+
+fn runMooneye(path: []const u8) !void {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    const rom = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => {
+            if (build_options.require_test_roms) {
+                std.debug.print("ROM introuvable : {s}\n", .{path});
+                return err;
+            }
+            return error.SkipZigTest;
+        },
+        else => return err,
+    };
+    defer allocator.free(rom);
+
+    const gameboy = try allocator.create(gb.GameBoy);
+    defer allocator.destroy(gameboy);
+    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
+    const cpu = &gameboy.cpu;
+
+    var cycles: u64 = 0;
+    const outcome: Outcome = while (cycles < max_cycles) {
+        // LD B,B ne change aucun registre : on peut juger avant de
+        // l'exécuter. Pendant un HALT, l'octet en PC n'est pas exécuté.
+        if (!cpu.halted and gameboy.bus.read(cpu.pc) == ld_b_b) {
+            const regs = [_]u8{ cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l };
+            break if (std.mem.eql(u8, &regs, &.{ 3, 5, 8, 13, 21, 34 })) .passed else .failed;
+        }
+        cycles += gameboy.step() catch |err| {
+            std.debug.print("PC={X:0>4} : {s}\n", .{ cpu.pc, @errorName(err) });
+            break .cpu_error;
+        };
+    } else .timeout;
+
+    if (outcome == .passed) return;
+    std.debug.print(
+        "\n{s} : {s} après {d} M-cycles, PC={X:0>4} B={X:0>2} C={X:0>2} D={X:0>2} E={X:0>2} H={X:0>2} L={X:0>2}\n",
+        .{ path, @tagName(outcome), cycles, cpu.pc, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l },
+    );
+    return error.MooneyeFailed;
+}
+
+// multicart_rom_8Mb vise une cartouche multi-jeux au câblage particulier
+// (MBC1M) : laissée de côté pour l'instant.
+
+test "mbc1 bits_bank1" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/bits_bank1.gb");
+}
+test "mbc1 bits_bank2" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/bits_bank2.gb");
+}
+test "mbc1 bits_mode" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/bits_mode.gb");
+}
+test "mbc1 bits_ramg" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/bits_ramg.gb");
+}
+test "mbc1 ram_64kb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/ram_64kb.gb");
+}
+test "mbc1 ram_256kb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/ram_256kb.gb");
+}
+test "mbc1 rom_512kb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_512kb.gb");
+}
+test "mbc1 rom_1Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_1Mb.gb");
+}
+test "mbc1 rom_2Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_2Mb.gb");
+}
+test "mbc1 rom_4Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_4Mb.gb");
+}
+test "mbc1 rom_8Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_8Mb.gb");
+}
+test "mbc1 rom_16Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_16Mb.gb");
+}
