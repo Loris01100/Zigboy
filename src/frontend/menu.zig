@@ -166,6 +166,9 @@ pub fn windowSize(scale: u8) [2]i32 {
     return .{ w, palette.height * @as(i32, scale) + line_height * ui };
 }
 
+/// Pas du volume, en points de pourcentage, au menu comme au clavier.
+pub const volume_step = 10;
+
 /// Ce que fait une entrée de menu (ou un raccourci clavier).
 pub const Command = union(enum) {
     quit,
@@ -243,6 +246,8 @@ pub const action_labels: std.EnumArray(Action, []const u8) = .init(.{
     .start = "Start",
     .turbo = "Turbo",
     .mute = "Muet",
+    .volume_down = "Volume -",
+    .volume_up = "Volume +",
     .palette = "Palette suivante",
     .fullscreen = "Plein ecran",
 });
@@ -298,8 +303,8 @@ pub const Ui = struct {
             .son => {
                 add(buf, &n, (Item{ .mark = check(config.muted), .label = "Muet", .command = .mute }).withDetail("{s}", .{keys.get(.mute)}));
                 add(buf, &n, (Item{ .label = "Volume" }).withDetail("{d} %", .{config.volume}));
-                add(buf, &n, .{ .label = "  Plus fort", .command = .{ .volume = 10 } });
-                add(buf, &n, .{ .label = "  Moins fort", .command = .{ .volume = -10 } });
+                add(buf, &n, (Item{ .label = "  Moins fort", .command = .{ .volume = -volume_step } }).withDetail("{s}", .{keys.get(.volume_down)}));
+                add(buf, &n, (Item{ .label = "  Plus fort", .command = .{ .volume = volume_step } }).withDetail("{s}", .{keys.get(.volume_up)}));
             },
             .ecran => {
                 add(buf, &n, (Item{ .mark = check(config.fullscreen), .label = "Plein ecran", .command = .fullscreen }).withDetail("{s}", .{keys.get(.fullscreen)}));
@@ -356,6 +361,9 @@ pub const Ui = struct {
             return null;
         };
         const command = list[index].command orelse return null;
+        // Le volume se règle en plusieurs clics : le menu reste ouvert,
+        // et sa ligne « Volume » suit.
+        if (command == .volume) return command;
         self.open = null;
         self.hover = null;
         switch (command) {
@@ -470,6 +478,22 @@ test "mouseDown : une ligne d'information ne fait rien et laisse le menu ouvert"
     const volume = l.itemRect(.son, ui.items(.son, &config, &buf), 1);
     try testing.expectEqual(@as(?Command, null), ui.mouseDown(l, &config, @floatFromInt(volume.x + 2), @floatFromInt(volume.y + 2)));
     try testing.expectEqual(Menu.son, ui.open.?);
+}
+
+test "mouseDown : Moins fort baisse le volume et laisse le menu ouvert" {
+    var ui: Ui = .{ .open = .son };
+    var config: Config = .{};
+    const l = layout(640, 600);
+    var buf: [max_items]Item = undefined;
+    for (0..3) |_| {
+        const quieter = l.itemRect(.son, ui.items(.son, &config, &buf), 2);
+        const command = ui.mouseDown(l, &config, @floatFromInt(quieter.x + 2), @floatFromInt(quieter.y + 2)).?;
+        try testing.expect(apply(command, &config));
+        try testing.expectEqual(Menu.son, ui.open.?);
+    }
+    try testing.expectEqual(@as(u8, 70), config.volume);
+    try testing.expectEqualStrings("70 %", ui.items(.son, &config, &buf)[1].detail());
+    try testing.expectEqualStrings("-", ui.items(.son, &config, &buf)[2].detail());
 }
 
 test "Touches : cliquer une action attend sa touche, Échap annule" {

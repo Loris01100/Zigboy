@@ -47,6 +47,8 @@ pub const Config = struct {
         .start = "Return",
         .turbo = "Tab",
         .mute = "M",
+        .volume_down = "-",
+        .volume_up = "=",
         .palette = "F1",
         .fullscreen = "F11",
     }),
@@ -64,6 +66,8 @@ pub const key_options: std.EnumArray(Action, []const u8) = .init(.{
     .start = "start",
     .turbo = "turbo",
     .mute = "muet",
+    .volume_down = "volume_moins",
+    .volume_up = "volume_plus",
     .palette = "palette",
     .fullscreen = "plein_ecran",
 });
@@ -114,7 +118,7 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
     );
     for (config.key_names.values, key_options.values, 0..) |name, option, i| {
         if (std.EnumArray(Action, []const u8).Indexer.keyForIndex(i) == .turbo)
-            try w.writeAll("# Raccourcis de l'émulateur. Maintenir turbo accélère.\n");
+            try w.writeAll("# Raccourcis de l'émulateur. Maintenir turbo accélère ;\n# maintenir volume_moins ou volume_plus fait défiler le volume.\n");
         try w.print("{s} = {s}\n", .{ option, name });
     }
 }

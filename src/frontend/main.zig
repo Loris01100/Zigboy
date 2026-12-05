@@ -10,7 +10,8 @@
 //! Options : zigboy.ini, dans le dossier courant, lu au lancement et créé
 //! avec les valeurs par défaut s'il manque (config.zig). Le bandeau en haut
 //! de la fenêtre (menu.zig : Jeu, Son, Ecran, Palette, Touches) et les
-//! raccourcis (M : son, F1 : palette, F11 : plein écran, réglables) les
+//! raccourcis (M : son, - et = : volume, F1 : palette, F11 : plein
+//! écran, réglables) les
 //! changent ; chaque changement réécrit le fichier. Menu ouvert, le jeu
 //! est en pause.
 //!
@@ -45,6 +46,7 @@ comptime {
         .{ k.x, c.SDLK_X },              .{ k.z, c.SDLK_Z },
         .{ k.@"return", c.SDLK_RETURN }, .{ k.backspace, c.SDLK_BACKSPACE },
         .{ k.tab, c.SDLK_TAB },          .{ k.m, c.SDLK_M },
+        .{ k.minus, c.SDLK_MINUS },      .{ k.equals, c.SDLK_EQUALS },
         .{ k.f1, c.SDLK_F1 },            .{ k.f11, c.SDLK_F11 },
     }) |pair| if (pair[0] != pair[1]) @compileError("keymap.zig : code de touche différent de SDL");
     if (menu.font_size != c.SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE) @compileError("menu.zig : taille de police différente de SDL");
@@ -195,6 +197,11 @@ const Live = struct {
     options: config.Config,
     keys: keymap.Keymap,
     colors: palette.Colors,
+    /// Jusqu'à quand (SDL_GetTicksNS) le titre affiche le volume, après
+    /// un changement.
+    volume_shown_until: u64 = 0,
+    /// Le titre est à refaire tout de suite, sans attendre la seconde.
+    title_dirty: bool = false,
 
     /// Exécute une commande du bandeau ou d'un raccourci. Renvoie true
     /// pour quitter.
@@ -208,8 +215,11 @@ const Live = struct {
     /// Les options ont changé depuis `before` : on applique, on enregistre.
     fn changed(self: *Live, before: config.Config) void {
         const now = &self.options;
-        if (now.volume != before.volume or now.muted != before.muted)
+        if (now.volume != before.volume or now.muted != before.muted) {
             if (self.audio_stream) |stream| setVolume(stream, now.volume, now.muted);
+            self.volume_shown_until = c.SDL_GetTicksNS() + volume_shown_ns;
+            self.title_dirty = true;
+        }
         if (now.palette != before.palette) self.colors = now.palette.colors(now.custom);
         if (now.fullscreen != before.fullscreen) _ = c.SDL_SetWindowFullscreen(self.window, now.fullscreen);
         if (now.scale != before.scale and !now.fullscreen) {
@@ -292,6 +302,7 @@ fn run(
     var deadline = c.SDL_GetTicksNS();
     var fps_start = deadline;
     var fps_frames: u32 = 0;
+    var fps: f64 = 0;
     var turbo = false;
     var frame_count: u64 = 0;
     while (true) {
@@ -328,14 +339,16 @@ fn run(
                         return;
                     }
                     // Répétition automatique du clavier : la touche est
-                    // déjà enfoncée, ce n'est pas un nouvel appui.
-                    if (event.key.repeat) continue;
+                    // déjà enfoncée, ce n'est pas un nouvel appui. Seul le
+                    // volume en profite : maintenir la touche le fait défiler.
+                    const bound = live.keys.action(key);
+                    if (event.key.repeat and !(ui.rebinding == null and bound != null and bound.?.repeats())) continue;
                     if (down) if (ui.rebinding) |action| {
                         live.rebind(action, key);
                         ui.rebinding = null;
                         continue;
                     };
-                    const action = live.keys.action(key) orelse continue;
+                    const action = bound orelse continue;
                     // Les relâchements passent toujours, même menu ouvert :
                     // sinon un bouton resterait enfoncé pour le jeu.
                     if (action.button()) |button| {
@@ -353,6 +366,12 @@ fn run(
                         },
                         .mute => if (down) {
                             _ = live.execute(.mute);
+                        },
+                        .volume_down => if (down) {
+                            _ = live.execute(.{ .volume = -menu.volume_step });
+                        },
+                        .volume_up => if (down) {
+                            _ = live.execute(.{ .volume = menu.volume_step });
                         },
                         .palette => if (down) {
                             _ = live.execute(.{ .palette = live.options.palette.next() });
@@ -389,18 +408,14 @@ fn run(
         var now = c.SDL_GetTicksNS();
         if (now - fps_start >= ns_per_s) {
             const elapsed: f64 = @floatFromInt(now - fps_start);
-            const fps = @as(f64, @floatFromInt(fps_frames)) * ns_per_s / elapsed;
-            var buf: [128]u8 = undefined;
-            if (std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}", .{
-                title,
-                fps,
-                if (live.options.muted) " - muet" else "",
-                if (running) "" else " - pause",
-            }, 0)) |t|
-                _ = c.SDL_SetWindowTitle(window, t)
-            else |_| {}
+            fps = @as(f64, @floatFromInt(fps_frames)) * ns_per_s / elapsed;
             fps_start = now;
             fps_frames = 0;
+            live.title_dirty = true;
+        }
+        if (live.title_dirty) {
+            live.title_dirty = false;
+            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, running);
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
@@ -409,6 +424,28 @@ fn run(
         now = c.SDL_GetTicksNS();
         if (deadline > now) c.SDL_DelayNS(deadline - now);
     }
+}
+
+/// Combien de temps le titre affiche le volume après un changement.
+const volume_shown_ns = 2 * ns_per_s;
+
+/// Titre de la fenêtre : le jeu, les FPS, puis l'état du son et la pause.
+fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, running: bool) void {
+    var volume_buf: [24]u8 = undefined;
+    const sound = if (options.muted)
+        " - muet"
+    else if (show_volume)
+        std.fmt.bufPrint(&volume_buf, " - volume {d} %", .{options.volume}) catch ""
+    else
+        "";
+    var buf: [160]u8 = undefined;
+    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}", .{
+        title,
+        fps,
+        sound,
+        if (running) "" else " - pause",
+    }, 0) catch return;
+    _ = c.SDL_SetWindowTitle(window, t);
 }
 
 fn currentLayout(renderer: *c.SDL_Renderer) menu.Layout {
