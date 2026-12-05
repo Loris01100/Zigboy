@@ -44,18 +44,15 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    // Les ROMs individuelles de cpu_instrs se déclarent MBC1, mais font
-    // 32 Kio : sans changement de banque, elles se lisent comme une ROM
-    // ONLY. Le vrai MBC1 arrive en phase 6.
-    const header = try gb.cartridge.Header.parse(rom);
-    if (rom.len > 32 * 1024) {
-        std.debug.print("{s} : ROM de plus de 32 Kio, MBC pas encore géré\n", .{rom_path});
+    const cart = gb.Cartridge.init(rom) catch |err| {
+        std.debug.print("{s} : cartouche non prise en charge ({s})\n", .{ rom_path, @errorName(err) });
         std.process.exit(1);
-    }
+    };
+    const header = cart.header();
     std.debug.print("{s} ({s})\n", .{ header.title, header.typeName() });
 
     const gameboy = try arena.create(gb.GameBoy);
-    gameboy.* = gb.GameBoy.init(.{ .rom_only = .{ .rom = rom } });
+    gameboy.* = gb.GameBoy.init(cart);
     // LY constant à 0x90, comme dans les journaux de Gameboy Doctor : les
     // boucles d'attente de VBlank (LY == 0x90) se terminent comme chez
     // lui. Et IF lu sans ses bits inutilisés, sinon 02-interrupts diverge.

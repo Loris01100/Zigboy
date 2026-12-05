@@ -38,15 +38,9 @@ fn runBlargg(path: []const u8) !void {
     };
     defer allocator.free(rom);
 
-    // Les ROMs individuelles de cpu_instrs se déclarent MBC1 mais font
-    // 32 Kio : sans changement de banque, elles se lisent comme une ROM
-    // ONLY. Le vrai MBC1 arrive en phase 6.
-    _ = try gb.cartridge.Header.parse(rom);
-    if (rom.len > 32 * 1024) return error.MbcNotSupported;
-
     const gameboy = try allocator.create(gb.GameBoy);
     defer allocator.destroy(gameboy);
-    gameboy.* = gb.GameBoy.init(.{ .rom_only = .{ .rom = rom } });
+    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
     const bus = &gameboy.bus;
 
     var cycles: u64 = 0;
@@ -108,6 +102,11 @@ test "cpu_instrs 10-bit ops" {
 }
 test "cpu_instrs 11-op a,(hl)" {
     try runBlargg(rom_dir ++ "cpu_instrs/individual/11-op a,(hl).gb");
+}
+// Les onze tests à la suite, sur une ROM MBC1 de 64 Kio : n'écrit
+// « Passed » qu'à la toute fin, si tous ont réussi.
+test "cpu_instrs (ROM complète)" {
+    try runBlargg(rom_dir ++ "cpu_instrs/cpu_instrs.gb");
 }
 test "instr_timing" {
     try runBlargg(rom_dir ++ "instr_timing/instr_timing.gb");

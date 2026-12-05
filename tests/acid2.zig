@@ -63,10 +63,9 @@ test "dmg-acid2 : image identique à la référence" {
         return error.BadReference;
     }
 
-    _ = try gb.cartridge.Header.parse(rom);
     const gameboy = try allocator.create(gb.GameBoy);
     defer allocator.destroy(gameboy);
-    gameboy.* = gb.GameBoy.init(.{ .rom_only = .{ .rom = rom } });
+    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
     const cpu = &gameboy.cpu;
     const bus = &gameboy.bus;
 

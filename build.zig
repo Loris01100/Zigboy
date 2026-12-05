@@ -152,6 +152,23 @@ pub fn build(b: *std.Build) void {
     const tetris_step = b.step("tetris", "Rejoue des parties de Tetris et compare l'écran");
     tetris_step.dependOn(&tetris_cmd.step);
 
+    // zig build pokemon : intro et écran titre de Pokémon Rouge
+    // (tests/pokemon.zig). Comme Tetris : sauté si la ROM manque.
+    const pokemon_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/pokemon.zig"),
+            .target = target,
+            .optimize = safe_optimize,
+            .imports = &.{.{ .name = "gb", .module = gb_safe }},
+        }),
+    });
+    const pokemon_cmd = b.addRunArtifact(pokemon_tests);
+    pokemon_cmd.setCwd(b.path("."));
+    pokemon_cmd.has_side_effects = true;
+    test_step.dependOn(&pokemon_cmd.step);
+    const pokemon_step = b.step("pokemon", "Rejoue l'intro de Pokémon Rouge et compare l'écran");
+    pokemon_step.dependOn(&pokemon_cmd.step);
+
     // zig build sst [-- 27 cb37] : SingleStepTests du CPU.
     // Données à cloner dans test-roms/sm83 (ignoré par git, voir tests/sst.zig).
     // Toujours en ReleaseSafe : 500 000 cas passent vite, et les
