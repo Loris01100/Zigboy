@@ -1,9 +1,12 @@
-//! Décodeur PNG minimal, pour l'image de référence de dmg-acid2.
+//! Décodeur PNG minimal, pour les images de référence de dmg-acid2 et
+//! cgb-acid2.
 //!
-//! Gère seulement ce dont on a besoin : niveaux de gris sur 1, 2, 4 ou
-//! 8 bits (la référence de dmg-acid2 est en 2 bits), ou RGB sur 8 bits,
-//! sans entrelacement. Le résultat est un octet de gris par pixel ; une
-//! image RGB doit avoir R = G = B partout.
+//! Gère seulement ce dont on a besoin, sans entrelacement :
+//!   - niveaux de gris sur 1, 2, 4 ou 8 bits (dmg-acid2 : 2 bits) ;
+//!   - couleurs indexées sur 1, 2, 4 ou 8 bits (cgb-acid2 : 4 bits) : chaque
+//!     pixel est un numéro de couleur dans le chunk PLTE ;
+//!   - RGB sur 8 bits.
+//! Le résultat est un triplet R, G, B par pixel.
 //!
 //! Un PNG est une signature de 8 octets suivie de chunks
 //! (longueur, type, données, CRC). IHDR donne la taille et le format, les
@@ -17,11 +20,11 @@ const std = @import("std");
 pub const Image = struct {
     width: u32,
     height: u32,
-    /// `width × height` octets, ligne par ligne.
-    gray: []u8,
+    /// `width × height` pixels, ligne par ligne.
+    rgb: [][3]u8,
 
     pub fn deinit(self: Image, allocator: std.mem.Allocator) void {
-        allocator.free(self.gray);
+        allocator.free(self.rgb);
     }
 };
 
@@ -32,7 +35,8 @@ pub const Error = error{
     UnsupportedFormat,
     BadFilter,
     BadImageData,
-    NotGray,
+    /// Image indexée sans PLTE, ou pixel hors de la palette.
+    BadPalette,
 } || std.mem.Allocator.Error;
 
 const signature = "\x89PNG\r\n\x1a\n";
@@ -46,6 +50,9 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) Error!Image {
     var height: u32 = 0;
     var channels: usize = 0;
     var depth: u8 = 0;
+    var indexed = false;
+    var palette: [256][3]u8 = undefined;
+    var palette_len: usize = 0;
 
     var pos: usize = signature.len;
     while (true) {
@@ -64,8 +71,9 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) Error!Image {
             width = std.mem.readInt(u32, body[0..4], .big);
             height = std.mem.readInt(u32, body[4..8], .big);
             depth = body[8];
+            indexed = body[9] == 3;
             channels = switch (body[9]) {
-                0 => switch (depth) {
+                0, 3 => switch (depth) {
                     1, 2, 4, 8 => 1,
                     else => return error.UnsupportedFormat,
                 },
@@ -76,6 +84,11 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) Error!Image {
             // des deux premiers existe, et on refuse l'entrelacement (Adam7).
             if (body[10] != 0 or body[11] != 0 or body[12] != 0) return error.UnsupportedFormat;
             if (width == 0 or height == 0) return error.UnsupportedFormat;
+        } else if (std.mem.eql(u8, kind, "PLTE")) {
+            // Jusqu'à 256 couleurs de 3 octets.
+            if (len % 3 != 0 or len / 3 > 256) return error.BadChunk;
+            palette_len = len / 3;
+            for (palette[0..palette_len], 0..) |*color, i| color.* = body[i * 3 ..][0..3].*;
         } else if (std.mem.eql(u8, kind, "IDAT")) {
             try idat.appendSlice(allocator, body);
         } else if (std.mem.eql(u8, kind, "IEND")) {
@@ -84,6 +97,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) Error!Image {
         // Les autres chunks (gAMA, cHRM...) n'influent pas sur les octets.
     }
     if (channels == 0) return error.BadChunk;
+    if (indexed and palette_len == 0) return error.BadPalette;
 
     // Octets par ligne (sous 8 bits, plusieurs pixels par octet, bit de
     // poids fort en premier). Les filtres travaillent par octet, avec
@@ -119,27 +133,31 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8) Error!Image {
         }
     }
 
-    const gray = try allocator.alloc(u8, width * height);
-    errdefer allocator.free(gray);
+    const rgb = try allocator.alloc([3]u8, width * height);
+    errdefer allocator.free(rgb);
+    const max = (@as(u16, 1) << @intCast(depth)) - 1;
     for (0..height) |y| {
         const pixels = raw[y * (1 + stride) + 1 ..][0..stride];
-        for (gray[y * width ..][0..width], 0..) |*out, x| {
-            if (depth < 8) {
-                // Le pixel x occupe `depth` bits à partir du bit x × depth ;
-                // sa valeur, de 0 à 2^depth - 1, est ramenée sur 0..255.
-                const bit = x * depth;
-                const shift: u3 = @intCast(8 - depth - bit % 8);
-                const max = (@as(u16, 1) << @intCast(depth)) - 1;
-                const value = (pixels[bit / 8] >> shift) & max;
-                out.* = @intCast(value * 255 / max);
+        for (rgb[y * width ..][0..width], 0..) |*out, x| {
+            if (channels == 3) {
+                out.* = pixels[x * 3 ..][0..3].*;
                 continue;
             }
-            const p = pixels[x * channels ..][0..channels];
-            if (channels == 3 and (p[0] != p[1] or p[1] != p[2])) return error.NotGray;
-            out.* = p[0];
+            // Un seul échantillon : le pixel x occupe `depth` bits à
+            // partir du bit x × depth (sous 8 bits, plusieurs par octet).
+            const bit = x * depth;
+            const shift: u3 = @intCast(8 - depth - bit % 8);
+            const value = (pixels[bit / 8] >> shift) & max;
+            if (indexed) {
+                if (value >= palette_len) return error.BadPalette;
+                out.* = palette[value];
+            } else {
+                // Gris de 0 à 2^depth - 1, ramené sur 0..255.
+                out.* = @splat(@intCast(value * 255 / max));
+            }
         }
     }
-    return .{ .width = width, .height = height, .gray = gray };
+    return .{ .width = width, .height = height, .rgb = rgb };
 }
 
 /// Prédicteur de Paeth : celui des voisins gauche, haut et haut gauche le
@@ -166,10 +184,12 @@ test "paeth : le voisin le plus proche de a + b - c" {
 
 /// Assemble dans `buf` un PNG `width` × `height` dont le flux décompressé
 /// est `raw`, en un seul bloc zlib « stored » (non compressé).
-fn buildPng(buf: []u8, width: u8, height: u8, depth: u8, color_type: u8, raw: []const u8) ![]u8 {
+/// `plte` : le chunk PLTE, écrit s'il n'est pas vide.
+fn buildPng(buf: []u8, width: u8, height: u8, depth: u8, color_type: u8, plte: []const u8, raw: []const u8) ![]u8 {
     var w: std.Io.Writer = .fixed(buf);
     try w.writeAll(signature);
     try writeChunk(&w, "IHDR", &.{ 0, 0, 0, width, 0, 0, 0, height, depth, color_type, 0, 0, 0 });
+    if (plte.len > 0) try writeChunk(&w, "PLTE", plte);
     var zlib: [64]u8 = undefined;
     const len: u8 = @intCast(raw.len);
     zlib[0..7].* = .{ 0x78, 0x01, 1, len, 0, ~len, 0xFF };
@@ -183,11 +203,11 @@ fn buildPng(buf: []u8, width: u8, height: u8, depth: u8, color_type: u8, raw: []
 test "decode : gris 8 bits, filtres None et Sub" {
     // Ligne 0 : None, 0x00 0xFF. Ligne 1 : Sub, 0x55 puis +0x55 = 0xAA.
     var buf: [128]u8 = undefined;
-    const data = try buildPng(&buf, 2, 2, 8, 0, &.{ 0, 0x00, 0xFF, 1, 0x55, 0x55 });
+    const data = try buildPng(&buf, 2, 2, 8, 0, "", &.{ 0, 0x00, 0xFF, 1, 0x55, 0x55 });
     const image = try decode(std.testing.allocator, data);
     defer image.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 2), image.width);
-    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0xFF, 0x55, 0xAA }, image.gray);
+    try expectGray(&.{ 0x00, 0xFF, 0x55, 0xAA }, image);
 
     // Un octet corrompu : le CRC le détecte.
     data[signature.len + 8] ^= 1;
@@ -198,18 +218,36 @@ test "decode : gris 2 bits, filtre Up, ligne incomplète" {
     // 5 pixels de 2 bits : 00 01 10 11 | 01 (+ 6 bits de bourrage).
     // Ligne 1 : Up avec des différences nulles, donc la même.
     var buf: [128]u8 = undefined;
-    const data = try buildPng(&buf, 5, 2, 2, 0, &.{ 0, 0x1B, 0x40, 2, 0, 0 });
+    const data = try buildPng(&buf, 5, 2, 2, 0, "", &.{ 0, 0x1B, 0x40, 2, 0, 0 });
     const image = try decode(std.testing.allocator, data);
     defer image.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x55, 0xAA, 0xFF, 0x55, 0x00, 0x55, 0xAA, 0xFF, 0x55 }, image.gray);
+    try expectGray(&.{ 0x00, 0x55, 0xAA, 0xFF, 0x55, 0x00, 0x55, 0xAA, 0xFF, 0x55 }, image);
 }
 
-test "decode : RGB, gris exigé" {
+/// Chaque pixel de `image` est le gris de `expected` (R = G = B).
+fn expectGray(expected: []const u8, image: Image) !void {
+    try std.testing.expectEqual(expected.len, image.rgb.len);
+    for (expected, image.rgb) |gray, rgb| try std.testing.expectEqual([3]u8{ gray, gray, gray }, rgb);
+}
+
+test "decode : RGB 8 bits" {
     var buf: [128]u8 = undefined;
-    const gray = try decode(std.testing.allocator, try buildPng(&buf, 1, 1, 8, 2, &.{ 0, 7, 7, 7 }));
-    defer gray.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(u8, &.{7}, gray.gray);
-    try std.testing.expectError(error.NotGray, decode(std.testing.allocator, try buildPng(&buf, 1, 1, 8, 2, &.{ 0, 7, 8, 7 })));
+    const image = try decode(std.testing.allocator, try buildPng(&buf, 2, 1, 8, 2, "", &.{ 0, 1, 2, 3, 4, 5, 6 }));
+    defer image.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices([3]u8, &.{ .{ 1, 2, 3 }, .{ 4, 5, 6 } }, image.rgb);
+}
+
+test "decode : couleurs indexées sur 4 bits, PLTE" {
+    // 3 pixels de 4 bits : 1, 0, 2 (+ 4 bits de bourrage).
+    var buf: [128]u8 = undefined;
+    const plte = [_]u8{ 0xFF, 0, 0, 0, 0xFF, 0, 0, 0, 0xFF };
+    const image = try decode(std.testing.allocator, try buildPng(&buf, 3, 1, 4, 3, &plte, &.{ 0, 0x10, 0x20 }));
+    defer image.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices([3]u8, &.{ .{ 0, 0xFF, 0 }, .{ 0xFF, 0, 0 }, .{ 0, 0, 0xFF } }, image.rgb);
+
+    // Numéro 3 : hors d'une palette de 3 couleurs. Sans PLTE : refusé.
+    try std.testing.expectError(error.BadPalette, decode(std.testing.allocator, try buildPng(&buf, 1, 1, 4, 3, &plte, &.{ 0, 0x30 })));
+    try std.testing.expectError(error.BadPalette, decode(std.testing.allocator, try buildPng(&buf, 1, 1, 4, 3, "", &.{ 0, 0x00 })));
 }
 
 fn writeChunk(w: *std.Io.Writer, kind: *const [4]u8, body: []const u8) !void {

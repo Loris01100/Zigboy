@@ -62,7 +62,7 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(frontend_tests).step);
 
-    // Harnais Blargg (tests/blargg.zig) et dmg-acid2 (tests/acid2.zig),
+    // Harnais Blargg (tests/blargg.zig) et dmg-acid2 + cgb-acid2 (tests/acid2.zig),
     // dans `zig build test` tous les deux. ReleaseSafe : des dizaines de
     // millions d'instructions par ROM, et les dépassements d'entier dans le
     // cœur restent détectés. ROMs dans test-roms/, tests sautés si elles
@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
     blargg_cmd.has_side_effects = true;
     test_step.dependOn(&blargg_cmd.step);
 
-    // zig build acid2 : seulement dmg-acid2 (et le décodeur PNG).
+    // zig build acid2 : seulement dmg-acid2, cgb-acid2 (et le décodeur PNG).
     const acid2_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/acid2.zig"),
@@ -112,7 +112,7 @@ pub fn build(b: *std.Build) void {
     acid2_cmd.setCwd(b.path("."));
     acid2_cmd.has_side_effects = true;
     test_step.dependOn(&acid2_cmd.step);
-    const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 à la référence");
+    const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 et cgb-acid2 aux références");
     acid2_step.dependOn(&acid2_cmd.step);
 
     // zig build mooneye : ROMs mooneye emulator-only/mbc1 (tests/mooneye.zig),

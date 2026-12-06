@@ -202,6 +202,7 @@ pub const Bus = struct {
             0xFF4F => if (self.model == .cgb) self.ppu.readVbk() else 0xFF,
             // Seuls les bits 0 à 2 existent.
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.readColorPalette(addr) else 0xFF,
+            0xFF6C => if (self.model == .cgb) self.ppu.readOpri() else 0xFF,
             0xFF70 => if (self.model == .cgb) 0xF8 | @as(u8, self.wram_bank) else 0xFF,
             else => self.unimplementedRead(),
         };
@@ -238,6 +239,7 @@ pub const Bus = struct {
             0xFF40...0xFF45, 0xFF47...0xFF4B => self.requestPpuInterrupts(self.ppu.write(addr, value)),
             0xFF4F => if (self.model == .cgb) self.ppu.writeVbk(value),
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.writeColorPalette(addr, value),
+            0xFF6C => if (self.model == .cgb) self.ppu.writeOpri(value),
             // Choisir la banque 0 donne la banque 1.
             0xFF70 => if (self.model == .cgb) {
                 self.wram_bank = @max(1, @as(u3, @truncate(value)));
@@ -427,6 +429,21 @@ test "mode DMG : registres de palettes couleur lus 0xFF, écritures sans effet" 
     try std.testing.expectEqual(@as(u8, 0xFF), bus.ppu.bg_palettes.data[0]);
     try std.testing.expectEqual(@as(u8, 0), bus.ppu.obj_palettes.data[0]);
     try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "OPRI : registre GBC, lu 0xFF et sans effet en mode DMG" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    try std.testing.expectEqual(@as(u8, 0xFE), bus.read(0xFF6C));
+    bus.write(0xFF6C, 1);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF6C));
+    try std.testing.expectEqual(@as(u1, 1), bus.ppu.opri);
+
+    var dmg = try testBus(&buf);
+    dmg.write(0xFF6C, 1);
+    try std.testing.expectEqual(@as(u8, 0xFF), dmg.read(0xFF6C));
+    try std.testing.expectEqual(@as(u1, 0), dmg.ppu.opri);
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses + dmg.unimplemented_io_accesses);
 }
 
 test "écriture dans la zone ROM : rien ne change" {

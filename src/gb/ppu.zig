@@ -36,7 +36,14 @@
 //! En mode GBC (`cgb`), la ligne va dans `color_framebuffer`. Chaque
 //! case des tilemaps a un octet d'attributs dans la banque 1 de la VRAM
 //! (palette, banque de la tuile, retournements, priorité), et LCDC bit 0
-//! ne masque plus le fond.
+//! ne masque plus le fond. Les sprites prennent leur palette (0 à 7) et
+//! la banque de leur tuile dans les bits 0-3 de leur octet d'attributs.
+//! Entre sprites, l'ordre de l'OAM décide seul (sauf OPRI bit 0 = 1).
+//! Devant le fond, trois bits décident, dans cet ordre :
+//!   1. LCDC bit 0 = 0 : les sprites passent devant tout ;
+//!   2. couleur 0 du fond : le sprite passe devant ;
+//!   3. sinon, si la case du fond (bit 7 de son attribut) ou le sprite
+//!      (bit 7 du sien) demande la priorité au fond, le sprite est caché.
 //!
 //! Écran éteint (LCDC bit 7 = 0) : LY = 0, mode 0, le PPU ne bouge plus.
 //! Au rallumage, il repart du dot 0 de la ligne 0.
@@ -111,13 +118,17 @@ const sprite_count = oam_size / 4;
 /// Le PPU ne retient que 10 sprites par ligne.
 const max_sprites_per_line = 10;
 
-/// Octet 3 d'un sprite dans l'OAM (bits 0-3 : CGB seulement).
+/// Octet 3 d'un sprite dans l'OAM.
 /// Bit 7 : passe derrière les couleurs 1 à 3 du fond et de la fenêtre.
 const attr_bg_priority: u8 = 0x80;
 const attr_y_flip: u8 = 0x40;
 const attr_x_flip: u8 = 0x20;
-/// Bit 4 : palette OBP1 (sinon OBP0).
+/// Bit 4 (DMG) : palette OBP1 (sinon OBP0).
 const attr_palette: u8 = 0x10;
+/// Bit 3 (GBC) : tuile lue dans la banque 1 de la VRAM.
+const attr_bank: u8 = 0x08;
+/// Bits 0-2 (GBC) : palette couleur des sprites (OCPD), de 0 à 7.
+const attr_cgb_palette: u8 = 0x07;
 
 /// Un sprite tel que stocké dans l'OAM (4 octets). Y et X sont décalés :
 /// le coin haut gauche est à l'écran en (X − 8, Y − 16), si bien que
@@ -153,8 +164,8 @@ const TileAttrs = packed struct(u8) {
 };
 
 /// Un pixel du fond ou de la fenêtre en mode GBC, avant palette. Les
-/// sprites (étape 5) auront besoin de `color` et `priority` pour savoir
-/// s'ils passent devant.
+/// sprites ont besoin de `color` et `priority` pour savoir s'ils passent
+/// devant.
 const BgPixel = struct {
     color: u2 = 0,
     palette: u3 = 0,
@@ -225,6 +236,11 @@ pub const Ppu = struct {
     /// tuiles. Fixé par `GameBoy.initModel`, comme `Bus.model`, et pas
     /// dans les sauvegardes d'état.
     cgb: bool = false,
+    /// OPRI (0xFF6C, GBC) bit 0 : 0 = entre sprites, l'ordre de l'OAM
+    /// décide ; 1 = X d'abord, comme sur DMG. Le boot ROM de la GBC le met
+    /// à 0 pour un jeu GBC. Pas dans les sauvegardes d'état (pas encore :
+    /// étape 9), car aucun jeu ne le change.
+    opri: u1 = 0,
     /// OAM (0xFE00..0xFE9F), indexée depuis 0 : 40 sprites × 4 octets.
     oam: [oam_size]u8 = @splat(0),
 
@@ -292,14 +308,16 @@ pub const Ppu = struct {
 
     /// Tout, framebuffer compris : après un chargement, l'écran montre
     /// l'image de la sauvegarde sans attendre la frame suivante. Sauf
-    /// `cgb`, qui découle du modèle.
+    /// `cgb`, qui découle du modèle, et `opri`.
     pub fn serialize(self: *const Ppu, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try state.writeFields(w, self, &.{"cgb"});
+        try state.writeFields(w, self, unsaved);
     }
 
     pub fn deserialize(self: *Ppu, r: *std.Io.Reader) state.ReadError!void {
-        try state.readFields(r, self, &.{"cgb"});
+        try state.readFields(r, self, unsaved);
     }
+
+    const unsaved: []const []const u8 = &.{ "cgb", "opri" };
 
     /// Index dans `vram` de l'adresse CPU `addr` (0x8000..0x9FFF), dans
     /// la banque choisie par VBK.
@@ -314,6 +332,15 @@ pub const Ppu = struct {
 
     pub fn writeVbk(self: *Ppu, value: u8) void {
         self.vram_bank = @truncate(value);
+    }
+
+    /// OPRI (0xFF6C) : seul le bit 0 existe, les autres se lisent à 1.
+    pub fn readOpri(self: *const Ppu) u8 {
+        return 0xFE | @as(u8, self.opri);
+    }
+
+    pub fn writeOpri(self: *Ppu, value: u8) void {
+        self.opri = @truncate(value);
     }
 
     /// Le PPU lit les palettes pendant le mode 3 : le CPU n'y a pas accès.
@@ -435,13 +462,13 @@ pub const Ppu = struct {
 
     /// La ligne LY en mode GBC. Le fond est toujours dessiné : LCDC
     /// bit 0 ne le masque plus, il retire seulement sa priorité sur les
-    /// sprites (étape 5, comme les sprites eux-mêmes).
+    /// sprites.
     fn renderLineCgb(self: *Ppu) void {
+        const row = &self.color_framebuffer[self.ly];
         var bg: [screen_width]BgPixel = undefined;
         self.renderBackground(BgPixel, &bg);
-        for (&self.color_framebuffer[self.ly], bg) |*pixel, p| {
-            pixel.* = self.bg_palettes.color(p.palette, p.color);
-        }
+        for (row, bg) |*pixel, p| pixel.* = self.bg_palettes.color(p.palette, p.color);
+        if (self.lcdc & lcdc_obj_enable != 0) self.renderSpritesCgb(row, &bg);
     }
 
     /// Fond puis fenêtre de la ligne LY : indices de couleur (`u2`) en
@@ -499,22 +526,52 @@ pub const Ppu = struct {
         var buf: [max_sprites_per_line]Sprite = undefined;
         const sprites = self.selectSprites(&buf);
         // Ordre de priorité (DMG) : X croissant, puis index OAM croissant.
-        // Le tri par insertion est stable et la sélection suit l'ordre de
-        // l'OAM : à X égal, l'ordre de l'OAM est conservé.
-        std.sort.insertion(Sprite, sprites, {}, Sprite.lessX);
+        sortByX(sprites);
         for (row, bg_colors, 0..) |*pixel, bg_color, x| {
-            // Le premier sprite opaque en ce pixel gagne, même s'il passe
-            // derrière le fond : ceux de priorité plus basse restent cachés.
-            for (sprites) |sprite| {
-                const color = self.spritePixel(sprite, x) orelse continue;
-                const behind = sprite.attrs & attr_bg_priority != 0 and bg_color != 0;
-                if (!behind) {
-                    const palette = if (sprite.attrs & attr_palette != 0) self.obp1 else self.obp0;
-                    pixel.* = applyPalette(palette, color);
-                }
-                break;
+            const hit = self.spriteAt(sprites, x) orelse continue;
+            const behind = hit.sprite.attrs & attr_bg_priority != 0 and bg_color != 0;
+            if (!behind) {
+                const palette = if (hit.sprite.attrs & attr_palette != 0) self.obp1 else self.obp0;
+                pixel.* = applyPalette(palette, hit.color);
             }
         }
+    }
+
+    /// Sprites de la ligne LY en mode GBC, par-dessus `row`. `bg` donne,
+    /// pour chaque pixel, la couleur et la priorité du fond.
+    fn renderSpritesCgb(self: *const Ppu, row: *[screen_width]Rgb555, bg: *const [screen_width]BgPixel) void {
+        var buf: [max_sprites_per_line]Sprite = undefined;
+        const sprites = self.selectSprites(&buf);
+        // Par défaut, l'ordre de l'OAM, déjà celui de la sélection.
+        if (self.opri == 1) sortByX(sprites);
+        // LCDC bit 0 = 0 : le fond perd toute priorité.
+        const bg_can_win = self.lcdc & lcdc_bg_enable != 0;
+        for (row, bg, 0..) |*pixel, b, x| {
+            const hit = self.spriteAt(sprites, x) orelse continue;
+            const bg_asks = b.priority or hit.sprite.attrs & attr_bg_priority != 0;
+            if (bg_can_win and b.color != 0 and bg_asks) continue;
+            const palette: u3 = @intCast(hit.sprite.attrs & attr_cgb_palette);
+            pixel.* = self.obj_palettes.color(palette, hit.color);
+        }
+    }
+
+    /// X croissant, puis index OAM croissant : le tri par insertion est
+    /// stable et la sélection suit l'ordre de l'OAM, donc à X égal,
+    /// l'ordre de l'OAM est conservé.
+    fn sortByX(sprites: []Sprite) void {
+        std.sort.insertion(Sprite, sprites, {}, Sprite.lessX);
+    }
+
+    const SpriteHit = struct { sprite: Sprite, color: u2 };
+
+    /// Le sprite qui l'emporte en x : le premier opaque de `sprites`,
+    /// rangés par priorité. Il gagne même s'il passe derrière le fond :
+    /// ceux de priorité plus basse restent cachés.
+    fn spriteAt(self: *const Ppu, sprites: []const Sprite, x: usize) ?SpriteHit {
+        for (sprites) |sprite| {
+            if (self.spritePixel(sprite, x)) |color| return .{ .sprite = sprite, .color = color };
+        }
+        return null;
     }
 
     /// Couleur du sprite en x sur la ligne LY, ou `null` s'il ne couvre
@@ -531,7 +588,10 @@ pub const Ppu = struct {
         // haut est l'index pair, celle du bas la suivante (bit 0 ignoré) :
         // ses 16 lignes sont contiguës en VRAM.
         const tile = if (height == 16) sprite.tile & 0xFE else sprite.tile;
-        const color = self.tilePixel(@as(u16, tile) * 16, col, line);
+        // GBC : la tuile peut venir de la banque 1. Sur DMG, le bit 3 des
+        // attributs n'a pas de sens et est ignoré.
+        const bank_base: u16 = if (self.cgb and sprite.attrs & attr_bank != 0) vram_size else 0;
+        const color = self.tilePixel(bank_base + @as(u16, tile) * 16, col, line);
         return if (color == 0) null else color;
     }
 
@@ -1499,4 +1559,124 @@ test "mode DMG : les attributs de la banque 1 et color_framebuffer ignorés" {
     ppu.renderLine();
     try expectEqualSlices(u2, &.{ 0, 1, 2, 3 }, ppu.framebuffer[0][0..4]);
     try expectEqual(white, ppu.color_framebuffer[0][1]);
+}
+
+// --- Sprites en couleur (GBC) -------------------------------------------------
+
+/// PPU en mode GBC, fond et sprites 8 × 8 affichés. La palette 5 des
+/// sprites vaut rouge, vert, bleu (couleurs 1 à 3, la 0 est transparente).
+fn cgbSpritePpu() Ppu {
+    var ppu = cgbPpu(0x93);
+    for ([_]Rgb555{ red, green, blue }, 1..) |c, n| {
+        std.mem.writeInt(u16, ppu.obj_palettes.data[40 + n * 2 ..][0..2], c, .little);
+    }
+    return ppu;
+}
+
+test "sprites GBC : palette des bits 0-2, tuile de la banque 1 avec le bit 3" {
+    var ppu = cgbSpritePpu();
+    writeSolidTile(&ppu, 0x0010, 2); // tuile 1, banque 0
+    writeSolidTile(&ppu, vram_size + 0x0010, 3); // tuile 1, banque 1
+    setSprite(&ppu, 0, 16, 8, 1, 5);
+    setSprite(&ppu, 1, 16, 16, 1, attr_bank | 5);
+    ppu.renderLine();
+    try expectEqual(green, ppu.color_framebuffer[0][0]);
+    try expectEqual(blue, ppu.color_framebuffer[0][8]);
+    // Palette 0 des sprites : noire au démarrage.
+    setSprite(&ppu, 0, 16, 8, 1, 0);
+    ppu.renderLine();
+    try expectEqual(black, ppu.color_framebuffer[0][0]);
+    // Le framebuffer DMG n'est pas touché.
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][0]);
+}
+
+test "sprites GBC : l'ordre de l'OAM décide, X d'abord si OPRI = 1" {
+    var ppu = cgbSpritePpu();
+    writeSolidTile(&ppu, 0x0010, 1);
+    writeSolidTile(&ppu, 0x0020, 2);
+    // Index 0 en X = 12, index 1 en X = 10 : ils se chevauchent en 4..9.
+    setSprite(&ppu, 0, 16, 12, 1, 5);
+    setSprite(&ppu, 1, 16, 10, 2, 5);
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ green, green, red, red }, ppu.color_framebuffer[0][2..6]);
+
+    ppu.writeOpri(0xFF);
+    try expectEqual(@as(u8, 0xFF), ppu.readOpri());
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ green, green, green, green }, ppu.color_framebuffer[0][2..6]);
+    try expectEqual(red, ppu.color_framebuffer[0][10]);
+}
+
+test "sprites GBC : priorité du fond, de la case ou du sprite, sauf couleur 0" {
+    var ppu = cgbSpritePpu();
+    writeTestTile(&ppu, 0x0010); // fond : 0, 1, 2, 3, ...
+    writeSolidTile(&ppu, 0x0020, 1); // sprite : rouge partout
+    ppu.vram[0x1800] = 1;
+    ppu.vram[vram_size + 0x1800] = 3; // palette 3 : noir, rouge, vert, bleu
+    setSprite(&ppu, 0, 16, 8, 2, 5);
+
+    // Aucun bit : le sprite devant.
+    ppu.renderLine();
+    for (ppu.color_framebuffer[0][0..8]) |pixel| try expectEqual(red, pixel);
+
+    // Bit 7 du sprite : derrière les couleurs 1 à 3.
+    setSprite(&ppu, 0, 16, 8, 2, attr_bg_priority | 5);
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ red, red, green, blue }, ppu.color_framebuffer[0][0..4]);
+
+    // Bit 7 de la case : pareil, même si le sprite ne le demande pas.
+    setSprite(&ppu, 0, 16, 8, 2, 5);
+    writeSolidTile(&ppu, 0x0020, 3); // sprite bleu, pour le distinguer
+    ppu.vram[vram_size + 0x1800] = 0x80 | 3;
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ blue, red, green, blue }, ppu.color_framebuffer[0][0..4]);
+}
+
+test "sprites GBC : LCDC bit 0 = 0, sprites devant malgré les priorités" {
+    var ppu = cgbSpritePpu();
+    ppu.lcdc = 0x92;
+    writeSolidTile(&ppu, 0x0010, 3);
+    writeSolidTile(&ppu, 0x0020, 1);
+    ppu.vram[0x1800] = 1;
+    ppu.vram[0x1801] = 1;
+    ppu.vram[vram_size + 0x1800] = 0x80 | 3;
+    ppu.vram[vram_size + 0x1801] = 0x80 | 3;
+    setSprite(&ppu, 0, 16, 8, 2, attr_bg_priority | 5);
+    ppu.renderLine();
+    try expectEqual(red, ppu.color_framebuffer[0][0]);
+    // Le fond, lui, reste affiché.
+    try expectEqual(blue, ppu.color_framebuffer[0][8]);
+}
+
+test "sprites GBC : LCDC bit 1 = 0, pas de sprites" {
+    var ppu = cgbSpritePpu();
+    ppu.lcdc = 0x91;
+    writeSolidTile(&ppu, 0x0010, 3);
+    setSprite(&ppu, 0, 16, 8, 1, 5);
+    ppu.renderLine();
+    try expectEqual(white, ppu.color_framebuffer[0][0]);
+}
+
+test "sprites DMG : bits 0-3 des attributs ignorés" {
+    var ppu = spritePpu();
+    writeSolidTile(&ppu, 0x0010, 1);
+    writeSolidTile(&ppu, vram_size + 0x0010, 3);
+    setSprite(&ppu, 0, 16, 8, 1, attr_bank | 7);
+    ppu.renderLine();
+    try expectEqual(@as(u2, 1), ppu.framebuffer[0][0]);
+}
+
+test "OPRI : 0 par défaut, lu 0xFE | bit 0, pas dans les sauvegardes d'état" {
+    var ppu: Ppu = .{};
+    try expectEqual(@as(u8, 0xFE), ppu.readOpri());
+    ppu.writeOpri(0x03);
+    try expectEqual(@as(u8, 0xFF), ppu.readOpri());
+
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    try ppu.serialize(&w.writer);
+    var copy: Ppu = .{};
+    var r: std.Io.Reader = .fixed(w.written());
+    try copy.deserialize(&r);
+    try expectEqual(@as(u1, 0), copy.opri);
 }
