@@ -52,6 +52,15 @@ pub const Bus = struct {
     /// à 1 en mode DMG, où le registre n'existe pas.
     wram_bank: u3 = 1,
     hram: [0x7F]u8 = @splat(0),
+    /// KEY1 (0xFF4D), GBC seulement. Bit 7 : le CPU tourne en double
+    /// vitesse (8 MHz au lieu de 4). Pas encore dans les sauvegardes d'état.
+    double_speed: bool = false,
+    /// KEY1 bit 0 : un changement de vitesse est demandé ; il se fera à la
+    /// prochaine instruction STOP (voir `switchSpeed`).
+    speed_switch_armed: bool = false,
+    /// En double vitesse, l'APU avance d'un M-cycle (de vitesse normale)
+    /// tous les deux M-cycles du CPU : le M-cycle en attente.
+    apu_half_cycle: u1 = 0,
     ie: u8 = 0,
     /// P1/JOYP (0xFF00) : état des touches et sélection du groupe.
     joypad: Joypad = .{},
@@ -156,17 +165,45 @@ pub const Bus = struct {
 
     /// Fait avancer les composants (timer, PPU, APU) de `m_cycles`
     /// M-cycles. À appeler après chaque `Cpu.step`.
+    ///
+    /// En double vitesse, le CPU et le timer vont deux fois plus vite,
+    /// mais pas le PPU ni l'APU : un M-cycle ne dure plus que 2 dots.
     pub fn tick(self: *Bus, m_cycles: u8) void {
         const div_before = self.timer.counter;
         if (self.timer.tick(m_cycles)) self.requestInterrupt(.timer);
         // Séquenceur de trames de l'APU : un pas à chaque front descendant
         // du bit 4 de DIV (bit 12 du compteur), soit chaque fois que le
-        // compteur passe un multiple de 0x2000 (512 Hz).
-        const edges = ((self.timer.counter >> 13) -% (div_before >> 13)) & 0x07;
+        // compteur passe un multiple de 0x2000 (512 Hz). En double vitesse,
+        // DIV va deux fois plus vite : on suit son bit 5 (bit 13 du
+        // compteur) pour garder 512 Hz.
+        const shift: u4 = if (self.double_speed) 14 else 13;
+        const edges = ((self.timer.counter >> shift) -% (div_before >> shift)) & 0x07;
         for (0..edges) |_| self.apu.clockFrameSequencer();
-        self.apu.tick(m_cycles);
-        // 4 dots (cycles d'horloge) par M-cycle.
-        self.requestPpuInterrupts(self.ppu.tick(@as(u16, m_cycles) * 4));
+        if (self.double_speed) {
+            const total = @as(u16, m_cycles) + self.apu_half_cycle;
+            self.apu_half_cycle = @intCast(total % 2);
+            self.apu.tick(@intCast(total / 2));
+        } else self.apu.tick(m_cycles);
+        // 4 dots (cycles d'horloge) par M-cycle, 2 en double vitesse.
+        const dots: u16 = if (self.double_speed) 2 else 4;
+        self.requestPpuInterrupts(self.ppu.tick(@as(u16, m_cycles) * dots));
+    }
+
+    /// Appelée par l'instruction STOP : si KEY1 demande un changement de
+    /// vitesse, il a lieu maintenant et `true` est renvoyé (le CPU fait
+    /// alors une pause au lieu d'entrer en mode STOP).
+    pub fn switchSpeed(self: *Bus) bool {
+        if (!self.speed_switch_armed) return false;
+        self.speed_switch_armed = false;
+        self.double_speed = !self.double_speed;
+        self.apu_half_cycle = 0;
+        return true;
+    }
+
+    /// Le bit du compteur du timer dont le front descendant fait avancer
+    /// le séquenceur de l'APU (voir `tick`).
+    fn frameSequencerBit(self: *const Bus) u16 {
+        return if (self.double_speed) 0x2000 else 0x1000;
     }
 
     fn requestPpuInterrupts(self: *Bus, irq: ppu_mod.Interrupts) void {
@@ -199,6 +236,8 @@ pub const Bus = struct {
             0xFF44 => if (self.doctor_mode) 0x90 else self.ppu.read(addr),
             0xFF40...0xFF43, 0xFF45...0xFF4B => self.ppu.read(addr),
             // Registres de la GBC : absents sur Game Boy, lus 0xFF.
+            // Seuls les bits 0 et 7 de KEY1 existent.
+            0xFF4D => if (self.model == .cgb) 0x7E | @as(u8, @intFromBool(self.double_speed)) << 7 | @intFromBool(self.speed_switch_armed) else self.unimplementedRead(),
             0xFF4F => if (self.model == .cgb) self.ppu.readVbk() else 0xFF,
             // Seuls les bits 0 à 2 existent.
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.readColorPalette(addr) else 0xFF,
@@ -228,15 +267,21 @@ pub const Bus = struct {
                 }
             },
             0xFF04...0xFF07 => {
-                // Remettre DIV à 0 quand son bit 4 vaut 1 est aussi un
-                // front descendant pour le séquenceur de l'APU.
-                if (addr == 0xFF04 and self.timer.counter & 0x1000 != 0) self.apu.clockFrameSequencer();
+                // Remettre DIV à 0 quand son bit 4 (5 en double vitesse)
+                // vaut 1 est aussi un front descendant pour le séquenceur
+                // de l'APU.
+                if (addr == 0xFF04 and self.timer.counter & self.frameSequencerBit() != 0) self.apu.clockFrameSequencer();
                 if (self.timer.write(addr, value)) self.requestInterrupt(.timer);
             },
             0xFF0F => self.if_ = value & 0x1F,
             0xFF10...0xFF3F => self.apu.write(addr, value),
             0xFF46 => self.oamDma(value),
             0xFF40...0xFF45, 0xFF47...0xFF4B => self.requestPpuInterrupts(self.ppu.write(addr, value)),
+            0xFF4D => if (self.model == .cgb) {
+                self.speed_switch_armed = value & 1 != 0;
+            } else {
+                self.unimplemented_io_accesses += 1;
+            },
             0xFF4F => if (self.model == .cgb) self.ppu.writeVbk(value),
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.writeColorPalette(addr, value),
             0xFF6C => if (self.model == .cgb) self.ppu.writeOpri(value),
@@ -710,4 +755,58 @@ test "APU : remettre DIV à 0 avec son bit 4 à 1 fait avancer le séquenceur" {
     bus.timer.counter = 0x1000; // bit 12 à 1 : un pas
     bus.write(0xFF04, 0);
     try std.testing.expectEqual(@as(u3, 1), bus.apu.frame_step);
+}
+
+test "KEY1 : demande de changement de vitesse, faite par switchSpeed" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+
+    try std.testing.expectEqual(@as(u8, 0x7E), bus.read(0xFF4D));
+    try std.testing.expectEqual(false, bus.switchSpeed()); // rien de demandé
+    bus.write(0xFF4D, 0xFF); // seul le bit 0 s'écrit
+    try std.testing.expectEqual(@as(u8, 0x7F), bus.read(0xFF4D));
+    try std.testing.expectEqual(true, bus.switchSpeed());
+    try std.testing.expectEqual(@as(u8, 0xFE), bus.read(0xFF4D));
+    // Et retour à la vitesse normale.
+    bus.write(0xFF4D, 1);
+    try std.testing.expectEqual(true, bus.switchSpeed());
+    try std.testing.expectEqual(@as(u8, 0x7E), bus.read(0xFF4D));
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "double vitesse : le timer suit le CPU, le PPU garde son rythme" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.write(0xFF40, 0x91); // écran allumé
+    bus.double_speed = true;
+
+    // Une ligne dure 456 dots : 114 M-cycles, 228 en double vitesse.
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0xFF44));
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 1), bus.read(0xFF44));
+    // DIV avance toujours tous les 64 M-cycles du CPU.
+    try std.testing.expectEqual(@as(u8, 228 * 4 / 256), bus.read(0xFF04));
+}
+
+test "double vitesse : le séquenceur de l'APU avance tous les 4096 M-cycles" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.double_speed = true;
+
+    bus.timer.counter = 0;
+    bus.write(0xFF26, 0x00);
+    bus.write(0xFF26, 0x80);
+    for (0..4095) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u3, 0), bus.apu.frame_step);
+    bus.tick(1);
+    try std.testing.expectEqual(@as(u3, 1), bus.apu.frame_step);
+
+    // Remettre DIV à 0 : front descendant seulement si le bit 13 vaut 1.
+    bus.timer.counter = 0x1000;
+    bus.write(0xFF04, 0);
+    try std.testing.expectEqual(@as(u3, 1), bus.apu.frame_step);
+    bus.timer.counter = 0x2000;
+    bus.write(0xFF04, 0);
+    try std.testing.expectEqual(@as(u3, 2), bus.apu.frame_step);
 }

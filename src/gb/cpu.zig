@@ -58,6 +58,14 @@ pub const Cpu = struct {
     halt_bug: bool,
     /// STOP : mode basse consommation jusqu'à un appui sur un bouton.
     stopped: bool,
+    /// GBC : M-cycles d'arrêt qui restent après un changement de vitesse
+    /// (voir STOP). Pas dans les sauvegardes d'état.
+    speed_switch_pause: u16 = 0,
+
+    /// Durée totale d'un changement de vitesse, STOP compris : le CPU
+    /// attend que l'horloge se stabilise (environ 2050 M-cycles d'après
+    /// les Pan Docs).
+    pub const speed_switch_m_cycles = 2050;
 
     /// État post-boot d'une DMG (on saute la ROM de boot).
     pub fn init() Cpu {
@@ -100,13 +108,15 @@ pub const Cpu = struct {
 
     // --- Sauvegarde d'état (voir state.zig) ----------------------------
 
+    const not_saved: []const []const u8 = &.{"speed_switch_pause"};
+
     /// Tous les registres et drapeaux d'état, dans l'ordre des champs.
     pub fn serialize(self: *const Cpu, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try state.write(w, self);
+        try state.writeFields(w, self, not_saved);
     }
 
     pub fn deserialize(self: *Cpu, r: *std.Io.Reader) state.ReadError!void {
-        try state.read(r, self);
+        try state.readFields(r, self, not_saved);
         // Les 4 bits bas de F n'existent pas : toujours 0.
         self.f._unused = 0;
     }
@@ -155,6 +165,10 @@ pub const Cpu = struct {
     /// En STOP, ou en HALT sans interruption en attente, le CPU est à
     /// l'arrêt : 1 M-cycle sans rien exécuter.
     pub fn step(self: *Cpu, bus: anytype) Error!u8 {
+        if (self.speed_switch_pause > 0) {
+            self.speed_switch_pause -= 1;
+            return 1;
+        }
         // STOP ne se réveille que sur une touche, quels que soient IE et IF.
         if (self.stopped) {
             if (!buttonHeld(bus)) return 1;
@@ -208,6 +222,15 @@ pub const Cpu = struct {
     /// Interruptions demandées (IF) et autorisées (IE).
     fn pendingInterrupts(bus: anytype) u8 {
         return bus.read(0xFFFF) & bus.read(0xFF0F) & 0x1F;
+    }
+
+    /// Demande au bus de faire le changement de vitesse de la GBC, s'il
+    /// est demandé. Un bus sans double vitesse (celui des tests SST) n'a
+    /// pas de `switchSpeed` : jamais de changement.
+    fn switchSpeed(bus: anytype) bool {
+        const B = @typeInfo(@TypeOf(bus)).pointer.child;
+        if (comptime !@hasDecl(B, "switchSpeed")) return false;
+        return bus.switchSpeed();
     }
 
     /// Une touche du groupe sélectionné est-elle tenue ? Lue dans P1
@@ -570,6 +593,12 @@ pub const Cpu = struct {
             }
             if (!pending) _ = self.fetch(bus);
             bus.write(0xFF04, 0); // DIV est remis à 0
+            // GBC : si KEY1 demande un changement de vitesse, il se fait
+            // ici, et le CPU marque une pause au lieu d'entrer en STOP.
+            if (switchSpeed(bus)) {
+                self.speed_switch_pause = speed_switch_m_cycles - 1;
+                return 1;
+            }
             self.stopped = true;
             return 1;
         }
@@ -1624,6 +1653,34 @@ test "STOP avec une touche tenue : HALT (2 octets) ou rien (1 octet)" {
     try expectEqual(false, cpu.halted);
     try expectEqual(false, cpu.stopped);
     try expectEqual(@as(u16, 0xC003), cpu.pc);
+}
+
+test "STOP avec KEY1 bit 0 (GBC) : double vitesse, pause de 2050 M-cycles" {
+    var buf: [32 * 1024]u8 = undefined;
+    var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x04 }); // STOP ; INC B
+    bus.model = .cgb;
+    bus.write(0xFF4D, 1);
+    bus.timer.counter = 0x1234;
+
+    var cycles: u32 = try cpu.step(&bus);
+    try expectEqual(false, cpu.stopped);
+    try expectEqual(true, bus.double_speed);
+    try expectEqual(@as(u8, 0x80), bus.read(0xFF4D) & 0x81);
+    try expectEqual(@as(u16, 0), bus.timer.counter); // DIV remis à 0
+    try expectEqual(@as(u16, 0xC002), cpu.pc);
+    while (cpu.pc == 0xC002 and cpu.b == 0) cycles += try cpu.step(&bus);
+    // Les 2050 M-cycles du changement, puis INC B (1 M-cycle).
+    try expectEqual(@as(u32, Cpu.speed_switch_m_cycles + 1), cycles);
+    try expectEqual(@as(u8, 1), cpu.b);
+}
+
+test "STOP sans demande de KEY1 (GBC) : mode STOP, vitesse inchangée" {
+    var buf: [32 * 1024]u8 = undefined;
+    var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00 });
+    bus.model = .cgb;
+    _ = try cpu.step(&bus);
+    try expectEqual(true, cpu.stopped);
+    try expectEqual(false, bus.double_speed);
 }
 
 test "interruption : IME = 0, bit effacé de IF, PC empilé, saut au vecteur" {

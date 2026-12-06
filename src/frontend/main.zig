@@ -676,11 +676,12 @@ fn drawText(renderer: *c.SDL_Renderer, l: menu.Layout, color: palette.Rgba, x: i
 /// Exécute jusqu'à la fin de l'image en cours. Si l'écran est éteint
 /// (LCDC bit 7), `frame_ready` ne passe jamais à `true` : on s'arrête
 /// alors après la durée d'une image, pour que la fenêtre reste réactive.
+/// En double vitesse (GBC), une image dure deux fois plus de M-cycles.
 fn runFrame(gameboy: *gb.GameBoy) !void {
     const ppu = &gameboy.bus.ppu;
     ppu.frame_ready = false;
     var cycles: u32 = 0;
-    while (!ppu.frame_ready and cycles < m_cycles_per_frame) {
+    while (!ppu.frame_ready and cycles < m_cycles_per_frame * @as(u32, if (gameboy.bus.double_speed) 2 else 1)) {
         cycles += gameboy.step() catch |err| {
             const cpu = &gameboy.cpu;
             std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, gameboy.bus.read(cpu.pc), @errorName(err) });

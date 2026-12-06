@@ -109,14 +109,15 @@ const Player = struct {
     }
 
     /// Comme `runFrame` du frontend : jusqu'à la fin de l'image, ou la
-    /// durée d'une image si l'écran est éteint.
+    /// durée d'une image si l'écran est éteint (deux fois plus de M-cycles
+    /// en double vitesse).
     fn runFrames(self: *Player, n: u32) !void {
         const gameboy = self.gameboy;
         const ppu = &gameboy.bus.ppu;
         for (0..n) |_| {
             ppu.frame_ready = false;
             var cycles: u32 = 0;
-            while (!ppu.frame_ready and cycles < m_cycles_per_frame) {
+            while (!ppu.frame_ready and cycles < m_cycles_per_frame * @as(u32, if (gameboy.bus.double_speed) 2 else 1)) {
                 cycles += gameboy.step() catch |err| {
                     const cpu = &gameboy.cpu;
                     std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, gameboy.bus.read(cpu.pc), @errorName(err) });
