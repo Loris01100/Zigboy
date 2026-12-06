@@ -26,13 +26,14 @@ zig fmt build.zig src tests # formate le code (la CI fait --check)
 `zig build test` lance les tests unitaires du cœur et du frontend (seulement les fichiers sans SDL, listés dans [src/frontend/tests.zig](src/frontend/tests.zig)), puis les ROMs de test. Chaque groupe a aussi sa propre commande :
 
 ```sh
+zig build blargg    # ROMs de Blargg : cpu_instrs, instr_timing, dmg_sound, cgb_sound, oam_bug (en DMG)
 zig build acid2     # dmg-acid2 et cgb-acid2, comparés pixel par pixel aux images de référence
 zig build mooneye   # ROMs mooneye : MBC, timer, ppu/stat_lyc_onoff
 zig build tetris    # parties de Tetris rejouées (ROM dans roms/)
 zig build pokemon   # intro de Pokémon Rouge rejouée (ROM dans roms/)
 ```
 
-Les ROMs Blargg (`cpu_instrs`, `instr_timing`, `dmg_sound`…) sont lancées par `zig build test`. Un test dont la ROM manque est sauté, sauf avec `-Drequire-test-roms` (utilisé en CI) : il échoue alors. Tetris et Pokémon sont toujours sautés sans leur ROM, puisque la CI ne les a pas.
+Les ROMs Blargg (`cpu_instrs`, `instr_timing`, `dmg_sound`, `oam_bug`…) sont lancées par `zig build test`. Un test dont la ROM manque est sauté, sauf avec `-Drequire-test-roms` (utilisé en CI) : il échoue alors. Tetris et Pokémon sont toujours sautés sans leur ROM, puisque la CI ne les a pas.
 
 Récupération des ROMs de test (les mêmes commandes que la [CI](.github/workflows/ci.yml)) :
 

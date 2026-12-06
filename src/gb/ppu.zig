@@ -80,6 +80,8 @@ pub const dots_per_frame = dots_per_line * lines_per_frame;
 pub const vblank_line = 144;
 
 const oam_scan_end = 80;
+/// Dot où reprend la ligne 0 quand l'écran est rallumé.
+const lcd_on_dot = 4;
 const drawing_end = oam_scan_end + 172;
 
 /// LCDC bit 7 : écran allumé.
@@ -405,6 +407,110 @@ pub const Ppu = struct {
         return irq;
     }
 
+    // --- Bug de corruption de l'OAM (DMG) -------------------------------
+    //
+    // Pendant le mode 2, le PPU lit l'OAM rangée par rangée : 20 rangées
+    // de 8 octets, une par M-cycle. Un accès du CPU à 0xFE00..0xFEFF au
+    // même moment (lecture, écriture, ou simple incrément / décrément
+    // d'un registre 16 bits qui pointe là, voir `Cpu.oamBug`) abîme la
+    // rangée en cours de lecture. Les formules sont celles des Pan Docs,
+    // sur des mots de 16 bits : comme elles ne font que des opérations
+    // bit à bit, l'ordre des deux octets d'un mot n'a pas d'importance.
+    // La GBC n'a pas ce bug.
+
+    /// Rangée de l'OAM (0 à 19) que lit le PPU `ahead` dots après la
+    /// position actuelle, ou `null` s'il n'est pas en mode 2 à ce moment.
+    /// La ligne 0 qui suit l'allumage de l'écran n'a pas de mode 2.
+    pub fn oamScanRow(self: *const Ppu, ahead: u16) ?u5 {
+        if (self.cgb or !self.enabled()) return null;
+        // La rangée n est lue entre les dots 4n + lag et 4n + lag + 3.
+        // Avant `lag`, c'est encore la fin de la ligne précédente (HBlank
+        // ou VBlank) : pas de corruption.
+        if (self.dot + ahead < oam_row_lag) return null;
+        var dot = self.dot + ahead - oam_row_lag;
+        var ly = self.ly;
+        // Première ligne après l'allumage : mode 0 jusqu'au dot 80.
+        var first_line = self.ly == 0 and self.mode == .hblank and self.dot < oam_scan_end;
+        while (dot >= dots_per_line) {
+            dot -= dots_per_line;
+            ly = if (ly + 1 == lines_per_frame) 0 else ly + 1;
+            first_line = false;
+        }
+        if (ly >= vblank_line or first_line or dot >= oam_scan_end) return null;
+        return @intCast(dot / 4);
+    }
+
+    /// Retard (en dots) de la lecture des rangées sur le début de la
+    /// ligne, réglé sur les ROMs oam_bug de Blargg.
+    const oam_row_lag = 8;
+
+    /// Ce que le CPU fait sur le bus de l'OAM pendant un M-cycle.
+    pub const OamAccess = enum {
+        read,
+        write,
+        /// Lecture et incrément / décrément dans le même M-cycle
+        /// (POP, LD A,(HL+), LD A,(HL-)...).
+        read_inc,
+    };
+
+    /// Applique la corruption due à un accès `kind` du CPU `ahead` dots
+    /// après la position actuelle. Rien hors du mode 2.
+    pub fn oamBug(self: *Ppu, kind: OamAccess, ahead: u16) void {
+        const row = self.oamScanRow(ahead) orelse return;
+        switch (kind) {
+            .write => self.corruptRow(row, writeGlitch),
+            .read => self.corruptRow(row, readGlitch),
+            .read_inc => {
+                // Ni sur les 4 premières rangées, ni sur la dernière.
+                if (row >= 4 and row < 19) {
+                    const a = self.oamWord(row - 2, 0);
+                    const b = self.oamWord(row - 1, 0);
+                    const c = self.oamWord(row, 0);
+                    const d = self.oamWord(row - 1, 2);
+                    self.setOamWord(row - 1, 0, (b & (a | c | d)) | (a & c & d));
+                    // La rangée précédente, ainsi modifiée, est recopiée
+                    // dans la rangée lue et dans celle d'avant la précédente.
+                    const prev = self.oam[(@as(usize, row) - 1) * 8 ..][0..8].*;
+                    self.oam[@as(usize, row) * 8 ..][0..8].* = prev;
+                    self.oam[(@as(usize, row) - 2) * 8 ..][0..8].* = prev;
+                }
+                self.corruptRow(row, readGlitch);
+            },
+        }
+    }
+
+    fn writeGlitch(a: u16, b: u16, c: u16) u16 {
+        return ((a ^ c) & (b ^ c)) ^ c;
+    }
+
+    fn readGlitch(a: u16, b: u16, c: u16) u16 {
+        return b | (a & c);
+    }
+
+    /// Corruption simple de la rangée `row` (jamais la rangée 0) : son
+    /// premier mot devient `glitch(a, b, c)`, avec a son ancienne valeur,
+    /// b et c les mots 0 et 2 de la rangée précédente ; ses trois autres
+    /// mots sont recopiés de la rangée précédente.
+    fn corruptRow(self: *Ppu, row: u5, comptime glitch: fn (u16, u16, u16) u16) void {
+        if (row == 0) return;
+        const a = self.oamWord(row, 0);
+        const b = self.oamWord(row - 1, 0);
+        const c = self.oamWord(row - 1, 2);
+        self.setOamWord(row, 0, glitch(a, b, c));
+        const base = @as(usize, row) * 8;
+        @memcpy(self.oam[base + 2 .. base + 8], self.oam[base - 6 .. base]);
+    }
+
+    fn oamWord(self: *const Ppu, row: u5, word: u2) u16 {
+        const i = @as(usize, row) * 8 + @as(usize, word) * 2;
+        return std.mem.readInt(u16, self.oam[i..][0..2], .little);
+    }
+
+    fn setOamWord(self: *Ppu, row: u5, word: u2, value: u16) void {
+        const i = @as(usize, row) * 8 + @as(usize, word) * 2;
+        std.mem.writeInt(u16, self.oam[i..][0..2], value, .little);
+    }
+
     pub fn enabled(self: *const Ppu) bool {
         return self.lcdc & lcdc_enable != 0;
     }
@@ -699,9 +805,12 @@ pub const Ppu = struct {
                     self.mode = .hblank;
                     self.resetWindow();
                 } else if (!was_on and self.enabled()) {
-                    // Rallumage : début de la ligne 0 (dot et LY déjà à 0).
-                    // Cette première ligne n'a pas de mode 2 : STAT lit
-                    // le mode 0 jusqu'au dot 80, où commence le mode 3.
+                    // Rallumage : la ligne 0 repart du dot 4, elle dure
+                    // donc 452 dots (LY passe à 1 un M-cycle plus tôt :
+                    // oam_bug 1-lcd_sync de Blargg). Cette première ligne
+                    // n'a pas de mode 2 : STAT lit le mode 0 jusqu'au
+                    // dot 80, où commence le mode 3.
+                    self.dot = lcd_on_dot;
                     self.mode = .hblank;
                 }
             },
@@ -952,7 +1061,7 @@ test "écran éteint : LY = 0, mode 0, rien n'avance" {
     try expectEqual(@as(u16, 0), ppu.dot);
 }
 
-test "rallumage : repart du dot 0 de la ligne 0" {
+test "rallumage : repart du dot 4 de la ligne 0, qui dure 452 dots" {
     var ppu: Ppu = .{};
     gotoLine(&ppu, 120);
     _ = ppu.write(0xFF40, 0x11);
@@ -963,13 +1072,60 @@ test "rallumage : repart du dot 0 de la ligne 0" {
     try expectEqual(false, ppu.write(0xFF40, 0x91).stat);
     try expectEqual(Mode.hblank, ppu.mode);
     try expectEqual(@as(u8, 0), ppu.ly);
-    _ = ppu.tick(80);
+    try expectEqual(@as(u16, lcd_on_dot), ppu.dot);
+    _ = ppu.tick(oam_scan_end - lcd_on_dot);
     try expectEqual(Mode.drawing, ppu.mode);
     try expectEqual(true, ppu.tick(172).stat); // le vrai HBlank
     _ = ppu.tick(203);
     try expectEqual(@as(u8, 0), ppu.ly);
     _ = ppu.tick(1);
     try expectEqual(@as(u8, 1), ppu.ly);
+    // Les lignes suivantes ont leurs 456 dots.
+    _ = ppu.tick(dots_per_line - 1);
+    try expectEqual(@as(u8, 1), ppu.ly);
+    _ = ppu.tick(1);
+    try expectEqual(@as(u8, 2), ppu.ly);
+}
+
+test "bug de l'OAM : rangée lue pendant le mode 2, DMG seulement" {
+    var ppu: Ppu = .{};
+    gotoLine(&ppu, 10);
+    // Début de la ligne 10 : la rangée n est lue aux dots 4n + 8 à 4n + 11.
+    try expectEqual(@as(?u5, null), ppu.oamScanRow(0));
+    try expectEqual(@as(?u5, 0), ppu.oamScanRow(8));
+    try expectEqual(@as(?u5, 1), ppu.oamScanRow(12));
+    try expectEqual(@as(?u5, 19), ppu.oamScanRow(84));
+    try expectEqual(@as(?u5, null), ppu.oamScanRow(88));
+    // Une ligne plus loin, toujours en mode 2 ; pas en VBlank.
+    try expectEqual(@as(?u5, 1), ppu.oamScanRow(dots_per_line + 12));
+    var vblank: Ppu = .{};
+    gotoLine(&vblank, 100);
+    gotoLine(&vblank, 50); // ligne 150
+    try expectEqual(@as(?u5, null), vblank.oamScanRow(12));
+    // La GBC n'a pas le bug.
+    var color: Ppu = .{ .cgb = true };
+    gotoLine(&color, 10);
+    try expectEqual(@as(?u5, null), color.oamScanRow(12));
+}
+
+test "bug de l'OAM : corruption par écriture de la rangée 1" {
+    var ppu: Ppu = .{};
+    for (&ppu.oam, 0..) |*byte, i| byte.* = @intCast(i);
+    gotoLine(&ppu, 10);
+    ppu.oamBug(.write, 12); // rangée 1
+    // Premier mot : ((a ^ c) & (b ^ c)) ^ c, avec a = 0x0908, b = 0x0100,
+    // c = 0x0504 ; les trois autres viennent de la rangée 0.
+    const a: u16 = 0x0908;
+    const b: u16 = 0x0100;
+    const c: u16 = 0x0504;
+    try expectEqual(((a ^ c) & (b ^ c)) ^ c, std.mem.readInt(u16, ppu.oam[8..10], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 4, 5, 6, 7 }, ppu.oam[10..16]);
+    // Le reste ne bouge pas.
+    try expectEqual(@as(u8, 0), ppu.oam[0]);
+    try expectEqual(@as(u8, 16), ppu.oam[16]);
+    // Hors du mode 2, rien.
+    ppu.oamBug(.write, 200);
+    try expectEqual(@as(u8, 16), ppu.oam[16]);
 }
 
 test "écran éteint : le bit LY = LYC et le fil STAT gardent leur valeur" {

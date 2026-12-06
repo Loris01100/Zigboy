@@ -95,6 +95,9 @@ pub fn build(b: *std.Build) void {
     // sans ça, un résultat en cache masquerait une ROM ajoutée ou retirée.
     blargg_cmd.has_side_effects = true;
     test_step.dependOn(&blargg_cmd.step);
+    // zig build blargg : seulement les ROMs de Blargg.
+    const blargg_step = b.step("blargg", "Lance les ROMs de test de Blargg (CPU, son, bug de l'OAM)");
+    blargg_step.dependOn(&blargg_cmd.step);
 
     // zig build acid2 : seulement dmg-acid2, cgb-acid2 (et le décodeur PNG).
     const acid2_tests = b.addTest(.{

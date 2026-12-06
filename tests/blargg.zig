@@ -122,6 +122,12 @@ test "instr_timing" {
 // sortie (0 = réussi). Le texte affiché suit en $A004, terminé par 0.
 
 fn runBlarggMemory(path: []const u8) !void {
+    return runBlarggMemoryModel(path, null);
+}
+
+/// Comme `runBlarggMemory`, sur le modèle `forced` s'il est donné plutôt
+/// que celui qu'annonce l'en-tête.
+fn runBlarggMemoryModel(path: []const u8, forced: ?gb.Model) !void {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
 
@@ -140,7 +146,7 @@ fn runBlarggMemory(path: []const u8) !void {
     const gameboy = try allocator.create(gb.GameBoy);
     defer allocator.destroy(gameboy);
     // Les ROMs cgb_sound se déclarent GBC (0x0143) : le modèle suit l'en-tête.
-    const model = gb.Model.detect((try gb.cartridge.Header.parse(rom)).cgb_flag);
+    const model = forced orelse gb.Model.detect((try gb.cartridge.Header.parse(rom)).cgb_flag);
     gameboy.* = gb.GameBoy.initModel(try gb.Cartridge.init(rom), model);
     const ram = gameboy.bus.cart.ram();
 
@@ -234,4 +240,46 @@ test "cgb_sound 08-len ctr during power" {
 }
 test "cgb_sound 11-regs after power" {
     try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/11-regs after power.gb");
+}
+
+// --- oam_bug ---------------------------------------------------------------
+//
+// Bug de corruption de l'OAM de la DMG : un accès (ou un incrément 16 bits)
+// dans 0xFE00..0xFEFF pendant le mode 2 abîme la rangée que lit le PPU.
+// Le résultat dépend du M-cycle exact de l'accès dans la ligne. Comme
+// dmg_sound, ces ROMs écrivent leur résultat en RAM de cartouche. Leur
+// en-tête les dit compatibles GBC (0x80), mais la GBC n'a pas ce bug :
+// elles tournent en DMG.
+
+fn runBlarggMemoryDmg(path: []const u8) !void {
+    return runBlarggMemoryModel(path, .dmg);
+}
+
+test "oam_bug 1-lcd_sync" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/1-lcd_sync.gb");
+}
+test "oam_bug 2-causes" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/2-causes.gb");
+}
+test "oam_bug 3-non_causes" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/3-non_causes.gb");
+}
+test "oam_bug 4-scanline_timing" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/4-scanline_timing.gb");
+}
+test "oam_bug 5-timing_bug" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/5-timing_bug.gb");
+}
+test "oam_bug 6-timing_no_bug" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/6-timing_no_bug.gb");
+}
+test "oam_bug 8-instr_effect" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/rom_singles/8-instr_effect.gb");
+}
+// 7-timing_effect n'est lancée que dans la ROM complète : seule, elle
+// affiche l'OAM après chacune des ~19 corruptions, et ce texte, écrit
+// sans limite à partir de $A004, dépasse $BFFF et écrase son propre code
+// en $C000. La ROM complète n'affiche que « 07:ok » et vérifie le même CRC.
+test "oam_bug (ROM complète)" {
+    try runBlarggMemoryDmg(rom_dir ++ "oam_bug/oam_bug.gb");
 }

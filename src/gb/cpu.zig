@@ -20,6 +20,7 @@
 const std = @import("std");
 const state = @import("state.zig");
 const Model = @import("model.zig").Model;
+const OamAccess = @import("ppu.zig").Ppu.OamAccess;
 
 /// Registre F. Les 4 bits bas valent toujours 0.
 pub const Flags = packed struct(u8) {
@@ -63,6 +64,12 @@ pub const Cpu = struct {
     /// tourner. Sauvegardé à part, à la fin du fichier (version 6, voir
     /// `GameBoy.saveState`).
     locked: bool = false,
+    /// M-cycle en cours dans l'instruction (0 = lecture de l'opcode),
+    /// compté par `read`, `write` et les cycles internes. Le bus ne fait
+    /// avancer le PPU qu'après l'instruction : ce compteur sert à savoir
+    /// où en serait le PPU au moment d'un accès (bug de l'OAM, voir
+    /// `oamBug`). Revient à 0 à la fin de chaque `step`, jamais sauvegardé.
+    mc: u8 = 0,
 
     /// Durée totale d'un changement de vitesse, STOP compris : le CPU
     /// attend que l'horloge se stabilise (environ 2050 M-cycles d'après
@@ -110,7 +117,7 @@ pub const Cpu = struct {
 
     // --- Sauvegarde d'état (voir state.zig) ----------------------------
 
-    const not_saved: []const []const u8 = &.{ "speed_switch_pause", "locked" };
+    const not_saved: []const []const u8 = &.{ "speed_switch_pause", "locked", "mc" };
 
     /// Tous les registres et drapeaux d'état, dans l'ordre des champs.
     pub fn serialize(self: *const Cpu, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -167,6 +174,9 @@ pub const Cpu = struct {
     /// En STOP, en HALT sans interruption en attente, ou bloqué par un
     /// opcode illégal, le CPU est à l'arrêt : 1 M-cycle sans rien exécuter.
     pub fn step(self: *Cpu, bus: anytype) u8 {
+        // `mc` ne sert que pendant l'instruction : entre deux `step`, il
+        // vaut toujours 0.
+        defer self.mc = 0;
         if (self.locked) return 1;
         if (self.speed_switch_pause > 0) {
             self.speed_switch_pause -= 1;
@@ -192,7 +202,10 @@ pub const Cpu = struct {
         // EI s'exécute toujours avant qu'une interruption puisse être prise.
         if (self.ime) {
             const pending = pendingInterrupts(bus);
-            if (pending != 0) return wake_cycles + self.serviceInterrupt(bus, pending);
+            if (pending != 0) {
+                self.mc = wake_cycles;
+                return wake_cycles + self.serviceInterrupt(bus, pending);
+            }
         }
         // Délai de EI : l'instruction qui suit EI s'exécute encore avec
         // l'ancien IME ; les interruptions ne seront vues qu'après elle.
@@ -217,6 +230,7 @@ pub const Cpu = struct {
         self.ime_pending = false;
         const flags = bus.read(0xFF0F) & 0x1F;
         bus.write(0xFF0F, flags & ~(@as(u8, 1) << bit));
+        self.mc += 1; // M-cycle interne, avant ceux de l'empilement
         self.push(bus, self.pc);
         self.pc = 0x40 + 8 * @as(u16, bit);
         return 5;
@@ -243,7 +257,8 @@ pub const Cpu = struct {
     }
 
     fn fetch(self: *Cpu, bus: anytype) u8 {
-        const value = bus.read(self.pc);
+        // PC est incrémenté pendant la lecture : lecture + incrément.
+        const value = self.access(bus, .read_inc, self.pc);
         // HALT bug : PC n'avance pas une fois, l'octet sera relu.
         if (self.halt_bug) {
             self.halt_bug = false;
@@ -260,21 +275,67 @@ pub const Cpu = struct {
         return @as(u16, hi) << 8 | lo;
     }
 
-    /// Empile un mot : SP descend, octet haut écrit en premier.
+    /// Empile un mot : SP descend, octet haut écrit en premier. Coûte
+    /// 3 M-cycles : un interne (premier décrément de SP), puis les deux
+    /// écritures. Le décrément de SP pendant la première écriture compte
+    /// comme une seule écriture pour le bug de l'OAM.
     fn push(self: *Cpu, bus: anytype, value: u16) void {
+        self.idle(bus, self.sp);
         self.sp -%= 1;
-        bus.write(self.sp, @truncate(value >> 8));
+        self.write(bus, self.sp, @truncate(value >> 8));
         self.sp -%= 1;
-        bus.write(self.sp, @truncate(value));
+        self.write(bus, self.sp, @truncate(value));
     }
 
-    /// Dépile un mot : octet bas lu en premier, SP remonte.
+    /// Dépile un mot : octet bas lu en premier, SP remonte. La première
+    /// lecture a lieu pendant l'incrément de SP, pas la seconde.
     fn pop(self: *Cpu, bus: anytype) u16 {
-        const lo = bus.read(self.sp);
+        const lo = self.access(bus, .read_inc, self.sp);
         self.sp +%= 1;
-        const hi = bus.read(self.sp);
+        const hi = self.read(bus, self.sp);
         self.sp +%= 1;
         return @as(u16, hi) << 8 | lo;
+    }
+
+    // --- Accès mémoire et bug de l'OAM ----------------------------------
+
+    /// Lecture d'un octet : un M-cycle.
+    fn read(self: *Cpu, bus: anytype, addr: u16) u8 {
+        return self.access(bus, .read, addr);
+    }
+
+    /// Lecture pendant un M-cycle où un registre 16 bits pointant sur
+    /// `addr` est aussi incrémenté ou décrémenté.
+    fn access(self: *Cpu, bus: anytype, comptime kind: OamAccess, addr: u16) u8 {
+        self.oamBug(bus, kind, addr);
+        const value = bus.read(addr);
+        self.mc +%= 1;
+        return value;
+    }
+
+    /// Écriture d'un octet : un M-cycle.
+    fn write(self: *Cpu, bus: anytype, addr: u16, value: u8) void {
+        self.oamBug(bus, .write, addr);
+        bus.write(addr, value);
+        self.mc +%= 1;
+    }
+
+    /// M-cycle interne où l'unité d'incrément 16 bits (IDU) travaille sur
+    /// `addr` (INC rr, DEC rr, décrément de SP avant un empilement) : la
+    /// valeur passe sur le bus d'adresse, ce qui compte comme une
+    /// écriture pour le bug de l'OAM.
+    fn idle(self: *Cpu, bus: anytype, addr: u16) void {
+        self.oamBug(bus, .write, addr);
+        self.mc +%= 1;
+    }
+
+    /// Bug de corruption de l'OAM (DMG) : prévient le bus que `addr` est
+    /// sur le bus d'adresse pendant le M-cycle `mc`. Un bus sans ce bug
+    /// (celui des tests SST) n'a pas de `oamBug` : rien à faire.
+    fn oamBug(self: *const Cpu, bus: anytype, comptime kind: OamAccess, addr: u16) void {
+        const B = @typeInfo(@TypeOf(bus)).pointer.child;
+        if (comptime !@hasDecl(B, "oamBug")) return;
+        bus.oamBug(kind, addr, self.mc);
     }
 
     fn execute(self: *Cpu, bus: anytype, comptime op: u8) u8 {
@@ -309,8 +370,8 @@ pub const Cpu = struct {
         // LD (nn),SP : octet bas à nn, octet haut à nn+1
         if (op == 0x08) {
             const addr = self.fetch16(bus);
-            bus.write(addr, @truncate(self.sp));
-            bus.write(addr +% 1, @truncate(self.sp >> 8));
+            self.write(bus, addr, @truncate(self.sp));
+            self.write(bus, addr +% 1, @truncate(self.sp >> 8));
             return 5;
         }
 
@@ -325,28 +386,35 @@ pub const Cpu = struct {
             };
             if (p == 2) self.setHl(addr +% 1);
             if (p == 3) self.setHl(addr -% 1);
-            if (q == 0) bus.write(addr, self.a) else self.a = bus.read(addr);
+            // LD A,(HL+/-) lit pendant l'incrément ; LD (HL+/-),A écrit
+            // pendant l'incrément, ce qui compte comme une seule écriture.
+            if (q == 0)
+                self.write(bus, addr, self.a)
+            else if (p >= 2)
+                self.a = self.access(bus, .read_inc, addr)
+            else
+                self.a = self.read(bus, addr);
             return 2;
         }
 
         // LDH (n),A / LDH A,(n) : adresse 0xFF00 + n (registres d'E/S, HRAM)
         if (op == 0xE0 or op == 0xF0) {
             const addr = 0xFF00 | @as(u16, self.fetch(bus));
-            if (op == 0xE0) bus.write(addr, self.a) else self.a = bus.read(addr);
+            if (op == 0xE0) self.write(bus, addr, self.a) else self.a = self.read(bus, addr);
             return 3;
         }
 
         // LD (C),A / LD A,(C) : comme LDH, avec C à la place de n
         if (op == 0xE2 or op == 0xF2) {
             const addr = 0xFF00 | @as(u16, self.c);
-            if (op == 0xE2) bus.write(addr, self.a) else self.a = bus.read(addr);
+            if (op == 0xE2) self.write(bus, addr, self.a) else self.a = self.read(bus, addr);
             return 2;
         }
 
         // LD (nn),A / LD A,(nn)
         if (op == 0xEA or op == 0xFA) {
             const addr = self.fetch16(bus);
-            if (op == 0xEA) bus.write(addr, self.a) else self.a = bus.read(addr);
+            if (op == 0xEA) self.write(bus, addr, self.a) else self.a = self.read(bus, addr);
             return 4;
         }
 
@@ -416,6 +484,7 @@ pub const Cpu = struct {
         // INC rr / DEC rr : aucun flag touché
         if (x == 0 and z == 3) {
             const v = self.readRp(p);
+            self.idle(bus, v);
             self.writeRp(p, if (q == 0) v +% 1 else v -% 1);
             return 2;
         }
@@ -499,6 +568,7 @@ pub const Cpu = struct {
         // RET cc : un M-cycle de plus que RET quand il est pris (test de cc)
         if (x == 3 and z == 0 and y < 4) {
             if (!self.cond(@truncate(y))) return 2;
+            self.mc += 1; // M-cycle interne : test de cc
             self.pc = self.pop(bus);
             return 5;
         }
@@ -788,7 +858,7 @@ pub const Cpu = struct {
             3 => self.e,
             4 => self.h,
             5 => self.l,
-            6 => bus.read(self.hl()),
+            6 => self.read(bus, self.hl()),
             7 => self.a,
         };
     }
@@ -801,7 +871,7 @@ pub const Cpu = struct {
             3 => self.e = value,
             4 => self.h = value,
             5 => self.l = value,
-            6 => bus.write(self.hl(), value),
+            6 => self.write(bus, self.hl(), value),
             7 => self.a = value,
         }
     }

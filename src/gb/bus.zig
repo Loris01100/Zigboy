@@ -189,6 +189,16 @@ pub const Bus = struct {
         }
     }
 
+    /// Bug de corruption de l'OAM (DMG seulement) : le CPU met `addr` sur
+    /// le bus pendant le M-cycle `m_cycle` de l'instruction en cours (0 =
+    /// lecture de l'opcode), pour un accès `kind`. Le PPU n'a pas encore
+    /// avancé pour cette instruction : la rangée lue est celle du dot
+    /// `ppu.dot + 4 × m_cycle` (voir `Ppu.oamBug`).
+    pub fn oamBug(self: *Bus, kind: Ppu.OamAccess, addr: u16, m_cycle: u8) void {
+        if (self.model != .dmg or addr < 0xFE00 or addr > 0xFEFF) return;
+        self.ppu.oamBug(kind, @as(u16, m_cycle) * 4);
+    }
+
     /// Index dans `wram` de l'adresse `addr` (0xC000..0xFDFF, echo RAM
     /// comprise) : 0xC000 et 0xE000 tombent toutes deux sur l'octet 0.
     fn wramIndex(self: *const Bus, addr: u16) usize {
