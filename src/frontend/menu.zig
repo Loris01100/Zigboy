@@ -206,6 +206,8 @@ pub const Command = union(enum) {
     turbo_toggle,
     /// Mode de la touche turbo : maintenir (true) ou appui marche/arrêt.
     turbo_hold: bool,
+    /// Correction des couleurs des jeux Game Boy Color : oui ou non.
+    color_correction: bool,
     palette: Palette,
     /// Attendre une touche pour cette action.
     rebind: Action,
@@ -332,10 +334,18 @@ pub const Ui = struct {
     dragging: bool = false,
     /// L'accéléré est en marche.
     turbo: bool = false,
+    /// Le jeu tourne en mode Game Boy Color : il choisit ses couleurs, le
+    /// menu Palette est grisé et sans effet.
+    color: bool = false,
 
     /// Faut-il arrêter l'émulation ?
     pub fn busy(self: *const Ui) bool {
         return self.paused or self.open != null or self.rebinding != null;
+    }
+
+    /// Un menu grisé : il s'ouvre, mais ses entrées ne font rien.
+    pub fn disabled(self: *const Ui, menu: Menu) bool {
+        return self.color and menu == .palette;
     }
 
     /// Les entrées de `menu`, d'après les options et l'état du bandeau.
@@ -369,11 +379,19 @@ pub const Ui = struct {
                     .withDetail("{s}", .{if (config.turbo_hold) "Maintenir" else "Marche/arret"}));
                 add(buf, &n, (Item{ .label = "Vitesse turbo", .command = .{ .turbo = nextOf(&turbo_speeds, config.turbo) }, .cycle = true })
                     .withDetail("{s}", .{turboLabel(config.turbo)}));
+                add(buf, &n, (Item{ .label = "Couleurs GBC", .command = .{ .color_correction = !config.color_correction }, .cycle = true })
+                    .withDetail("{s}", .{if (config.color_correction) "Ecran GBC" else "Brutes"}));
             },
             .palette => {
-                for (std.enums.values(Palette)) |p|
-                    add(buf, &n, .{ .mark = radio(config.palette == p), .label = palette_labels.get(p), .command = .{ .palette = p } });
+                // Grisé : des lignes d'information, sans commande.
+                const enabled = !self.disabled(.palette);
+                for (std.enums.values(Palette)) |p| add(buf, &n, .{
+                    .mark = radio(config.palette == p),
+                    .label = palette_labels.get(p),
+                    .command = if (enabled) .{ .palette = p } else null,
+                });
                 add(buf, &n, (Item{ .label = "Suivante" }).withDetail("{s}", .{keys.get(.palette)}));
+                if (!enabled) add(buf, &n, .{ .label = "Jeux Game Boy seulement" });
             },
             .touches => for (std.enums.values(Action)) |action| {
                 const item: Item = .{ .label = action_labels.get(action), .command = .{ .rebind = action } };
@@ -481,13 +499,14 @@ pub fn apply(command: Command, config: *Config) bool {
         .scale => |s| config.scale = s,
         .turbo => |s| config.turbo = s,
         .turbo_hold => |hold| config.turbo_hold = hold,
+        .color_correction => |on| config.color_correction = on,
         .palette => |p| config.palette = p,
         .quit, .pause, .turbo_toggle, .rebind, .save_state, .load_state => {},
     }
     return config.volume != before.volume or config.muted != before.muted or
         config.fullscreen != before.fullscreen or config.scale != before.scale or
         config.turbo != before.turbo or config.turbo_hold != before.turbo_hold or
-        config.palette != before.palette;
+        config.color_correction != before.color_correction or config.palette != before.palette;
 }
 
 const testing = std.testing;
@@ -543,6 +562,46 @@ test "mouseDown : ouvrir, choisir une entrée, fermer" {
     try testing.expect(apply(command, &config));
     try testing.expectEqual(Palette.dmg, config.palette);
     try testing.expect(!apply(command, &config)); // déjà la bonne
+}
+
+test "mode GBC : le menu Palette s'ouvre mais ne fait rien" {
+    var ui: Ui = .{ .color = true };
+    var config: Config = .{};
+    const l = layout(640, 600);
+    try testing.expect(ui.disabled(.palette));
+    try testing.expect(!ui.disabled(.ecran));
+    const title = l.titleRect(.palette);
+    _ = ui.mouseDown(l, &config, @floatFromInt(title.x + 2), 5);
+    try testing.expectEqual(Menu.palette, ui.open.?);
+
+    var buf: [max_items]Item = undefined;
+    const list = ui.items(.palette, &config, &buf);
+    for (list) |item| try testing.expectEqual(@as(?Command, null), item.command);
+    // La palette choisie reste cochée.
+    try testing.expectEqual(Mark.selected, list[0].mark);
+    const dmg = l.itemRect(.palette, list, 1);
+    try testing.expectEqual(@as(?Command, null), ui.mouseDown(l, &config, @floatFromInt(dmg.x + 2), @floatFromInt(dmg.y + 2)));
+    try testing.expectEqual(Menu.palette, ui.open.?);
+    try testing.expectEqual(Palette.gris, config.palette);
+}
+
+test "Couleurs GBC : chaque clic inverse la correction, le menu reste ouvert" {
+    var ui: Ui = .{ .open = .ecran };
+    var config: Config = .{};
+    const l = layout(640, 600);
+    var buf: [max_items]Item = undefined;
+    const list = ui.items(.ecran, &config, &buf);
+    const i = for (list, 0..) |item, i| {
+        if (std.mem.eql(u8, item.label, "Couleurs GBC")) break i;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Ecran GBC", list[i].detail());
+    const r = l.itemRect(.ecran, list, i);
+    const command = ui.mouseDown(l, &config, @floatFromInt(r.x + 2), @floatFromInt(r.y + 2)).?;
+    try testing.expectEqual(Command{ .color_correction = false }, command);
+    try testing.expectEqual(Menu.ecran, ui.open.?);
+    try testing.expect(apply(command, &config));
+    try testing.expect(!config.color_correction);
+    try testing.expectEqualStrings("Brutes", ui.items(.ecran, &config, &buf)[i].detail());
 }
 
 test "mouseDown : clic hors du menu ou sur son titre, il se ferme" {

@@ -1,9 +1,10 @@
 //! Frontend SDL3 : une fenêtre qui affiche l'écran du Game Boy.
 //!
 //! Boucle : on exécute des instructions jusqu'à la fin d'une image
-//! (`frame_ready`), on convertit le framebuffer en RGBA, on l'envoie dans
-//! une texture agrandie à l'échelle entière sous le bandeau de menus,
-//! puis on attend l'échéance de l'image suivante (59,73 Hz, voir
+//! (`frame_ready`), on convertit le framebuffer en RGBA (palette.zig :
+//! la palette choisie en mode Game Boy, les couleurs du jeu en mode Game
+//! Boy Color), on l'envoie dans une texture agrandie à l'échelle entière
+//! sous le bandeau de menus, puis on attend l'échéance de l'image suivante (59,73 Hz, voir
 //! pacing.zig). Les FPS mesurés s'affichent dans le titre de la fenêtre.
 //! Tab maintenu accélère.
 //!
@@ -11,8 +12,8 @@
 //! avec les valeurs par défaut s'il manque (config.zig). Le bandeau en haut
 //! de la fenêtre (menu.zig : Jeu, Son, Ecran, Palette, Touches) et les
 //! raccourcis (M : son, - et = : volume, F1 : palette, F11 : plein
-//! écran, réglables) les
-//! changent ; chaque changement réécrit le fichier. Menu ouvert, le jeu
+//! écran, réglables) les changent ; chaque changement réécrit le fichier.
+//! En mode Game Boy Color, le menu Palette est grisé et F1 sans effet. Menu ouvert, le jeu
 //! est en pause.
 //!
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
@@ -60,16 +61,11 @@ comptime {
 const m_cycles_per_frame = gb.ppu.dots_per_frame / 4;
 const ns_per_s = 1_000_000_000;
 
-/// Faux tant que la Game Boy Color n'est pas complète (phase 7, étape 6) :
-/// un jeu compatible GBC lancé en mode CGB s'afficherait mal. En
-/// attendant, `modele = auto` donne une Game Boy.
-const cgb_ready = false;
-
 /// Le modèle à émuler pour ce jeu, d'après l'option `modele`.
 fn chooseModel(choice: config.ModelChoice, cgb_flag: u8) gb.Model {
     return switch (choice) {
         .dmg => .dmg,
-        .auto => if (cgb_ready) gb.Model.detect(cgb_flag) else .dmg,
+        .auto => gb.Model.detect(cgb_flag),
     };
 }
 
@@ -392,7 +388,8 @@ fn run(
         .colors = options.palette.colors(options.custom),
         .states = states,
     };
-    var ui: menu.Ui = .{};
+    const color = gameboy.bus.model == .cgb;
+    var ui: menu.Ui = .{ .color = color };
 
     var pixels: palette.Pixels = undefined;
     var deadline = c.SDL_GetTicksNS();
@@ -467,7 +464,8 @@ fn run(
                         .volume_up => if (down) {
                             _ = live.execute(.{ .volume = menu.volume_step });
                         },
-                        .palette => if (down) {
+                        // En couleur, le jeu choisit ses couleurs.
+                        .palette => if (down and !ui.color) {
                             _ = live.execute(.{ .palette = live.options.palette.next() });
                         },
                         .fullscreen => if (down) {
@@ -514,7 +512,10 @@ fn run(
         if (saver) |s| if (s.auto.update(s.cart, c.SDL_GetTicksNS())) s.write();
 
         if (!running or !turbo or frame_count % turbo_speed.presentEvery() == 0) {
-            palette.toRgba(&gameboy.bus.ppu.framebuffer, &live.colors, &pixels);
+            if (color)
+                palette.toRgbaColor(&gameboy.bus.ppu.color_framebuffer, live.options.color_correction, &pixels)
+            else
+                palette.toRgba(&gameboy.bus.ppu.framebuffer, &live.colors, &pixels);
             if (!c.SDL_UpdateTexture(texture, null, &pixels, palette.width * @sizeOf(palette.Rgba)))
                 return sdlError("SDL_UpdateTexture");
             draw(renderer.?, texture, &ui, &live.options);
@@ -613,7 +614,7 @@ fn draw(renderer: *c.SDL_Renderer, texture: *c.SDL_Texture, ui: *const menu.Ui, 
     } else for (std.enums.values(menu.Menu)) |m| {
         const r = l.titleRect(m);
         if (ui.open == m) fillRect(renderer, r, colors.highlight);
-        drawText(renderer, l, colors.text, r.x + char, r.y + margin, m.title());
+        drawText(renderer, l, if (ui.disabled(m)) colors.info else colors.text, r.x + char, r.y + margin, m.title());
     }
 
     const open = ui.open orelse {

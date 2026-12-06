@@ -1,6 +1,8 @@
-//! Conversion du framebuffer (une teinte u2 par pixel) en pixels RGBA
-//! pour la texture SDL, avec la palette choisie. Sans dépendance à SDL :
-//! testé par `zig build test`.
+//! Conversion du framebuffer en pixels RGBA pour la texture SDL. En mode
+//! Game Boy, chaque teinte u2 prend sa couleur dans la palette choisie ;
+//! en mode Game Boy Color, chaque couleur RGB555 passe en 8 bits par
+//! composante, adoucie ou non par la correction des couleurs. Sans
+//! dépendance à SDL : testé par `zig build test`.
 
 const std = @import("std");
 const gb = @import("gb");
@@ -71,6 +73,65 @@ pub fn toRgba(framebuffer: *const gb.ppm.Framebuffer, colors: *const Colors, pix
     for (framebuffer, pixels) |row, *out_row| {
         for (row, out_row) |shade, *out| out.* = colors[shade];
     }
+}
+
+/// Une couleur de la GBC en RGBA.
+///
+/// Sans correction : la conversion exacte de `gb.ppm.rgb888`, des
+/// couleurs vives comme celles de cgb-acid2.
+///
+/// Avec correction : l'écran de la GBC, sans rétroéclairage, mélange un
+/// peu les composantes et ne monte pas jusqu'au blanc pur. Les jeux ont
+/// été dessinés pour cet écran : affichés tels quels sur un écran de PC,
+/// ils paraissent trop saturés. Chaque composante de sortie est une
+/// moyenne pondérée des trois composantes d'entrée (sur 32 parts), plafonnée
+/// à 240. C'est la formule de byuu (higan, bsnes), reprise par de nombreux
+/// émulateurs.
+pub fn colorRgba(color: gb.ppu.Rgb555, correct: bool) Rgba {
+    if (!correct) {
+        const c = gb.ppm.rgb888(color);
+        return .{ c[0], c[1], c[2], 0xFF };
+    }
+    const r: u32 = color & 0x1F;
+    const g: u32 = color >> 5 & 0x1F;
+    const b: u32 = color >> 10 & 0x1F;
+    return .{ mixed(r * 26 + g * 4 + b * 2), mixed(g * 24 + b * 8), mixed(r * 6 + g * 4 + b * 22), 0xFF };
+}
+
+/// Une somme pondérée (poids totaux 32, composantes de 0 à 31) ramenée
+/// sur 8 bits : 960 = 30 × 32 donne 240, le plus clair que l'on garde.
+fn mixed(sum: u32) u8 {
+    return @intCast(@min(sum, 960) >> 2);
+}
+
+pub fn toRgbaColor(framebuffer: *const gb.ppm.ColorFramebuffer, correct: bool, pixels: *Pixels) void {
+    for (framebuffer, pixels) |row, *out_row| {
+        for (row, out_row) |color, *out| out.* = colorRgba(color, correct);
+    }
+}
+
+test "colorRgba : sans correction, la conversion de cgb-acid2" {
+    try std.testing.expectEqual(Rgba{ 0xFF, 0xFF, 0xFF, 0xFF }, colorRgba(0x7FFF, false));
+    try std.testing.expectEqual(Rgba{ 0xFF, 0, 0, 0xFF }, colorRgba(0x001F, false));
+    try std.testing.expectEqual(Rgba{ 0x84, 0, 0x08, 0xFF }, colorRgba(16 | 1 << 10, false));
+}
+
+test "colorRgba : avec correction, couleurs adoucies et blanc à 240" {
+    try std.testing.expectEqual(Rgba{ 0, 0, 0, 0xFF }, colorRgba(0, true));
+    try std.testing.expectEqual(Rgba{ 240, 240, 240, 0xFF }, colorRgba(0x7FFF, true));
+    // Rouge pur : 31 × 26 / 4 = 201, et un peu de bleu (31 × 6 / 4 = 46).
+    try std.testing.expectEqual(Rgba{ 201, 0, 46, 0xFF }, colorRgba(0x001F, true));
+    // Vert pur : un peu de rouge et de bleu (31 × 4 / 4 = 31).
+    try std.testing.expectEqual(Rgba{ 31, 186, 31, 0xFF }, colorRgba(0x03E0, true));
+}
+
+test "toRgbaColor : un pixel RGBA par couleur, à sa place" {
+    var fb: gb.ppm.ColorFramebuffer = @splat(@splat(0x7FFF));
+    fb[height - 1][width - 1] = 0x001F;
+    var pixels: Pixels = undefined;
+    toRgbaColor(&fb, false, &pixels);
+    try std.testing.expectEqual(Rgba{ 0xFF, 0xFF, 0xFF, 0xFF }, pixels[0][0]);
+    try std.testing.expectEqual(Rgba{ 0xFF, 0, 0, 0xFF }, pixels[height - 1][width - 1]);
 }
 
 test "toRgba : une couleur opaque par teinte" {

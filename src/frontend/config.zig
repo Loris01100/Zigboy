@@ -44,6 +44,9 @@ pub const Config = struct {
     /// true : l'accéléré dure tant que la touche est maintenue ; false :
     /// un appui l'active, un autre le désactive.
     turbo_hold: bool = true,
+    /// Jeux Game Boy Color : couleurs adoucies comme sur l'écran de la
+    /// console (true), ou brutes et plus vives (voir `palette.colorRgba`).
+    color_correction: bool = true,
     palette: palette.Palette = .gris,
     /// Les couleurs de la palette `perso`.
     custom: palette.Colors = .{ palette.rgb(0xE0F8D0), palette.rgb(0x88C070), palette.rgb(0x346856), palette.rgb(0x081820) },
@@ -124,13 +127,17 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
         \\# oui : maintenir la touche turbo accélère ; non : un appui active
         \\# l'accéléré, un autre appui le désactive.
         \\turbo_maintenir = {s}
+        \\# oui : couleurs des jeux Game Boy Color adoucies, comme sur l'écran
+        \\# de la console ; non : couleurs brutes, plus vives.
+        \\correction_couleurs = {s}
         \\
         \\[palette]
+        \\# Pour les jeux Game Boy (les jeux Game Boy Color ont leurs couleurs).
         \\# gris, dmg (vert du premier Game Boy), pocket, ou perso.
         \\nom = {s}
         \\# Les couleurs de perso, de la plus claire à la plus foncée (RRGGBB).
         \\perso =
-    , .{ @tagName(config.model), config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, yes_no(config.turbo_hold), @tagName(config.palette) });
+    , .{ @tagName(config.model), config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, yes_no(config.turbo_hold), yes_no(config.color_correction), @tagName(config.palette) });
     for (config.custom) |color| try w.print(" {X:0>2}{X:0>2}{X:0>2}", .{ color[0], color[1], color[2] });
     try w.writeAll(
         \\
@@ -239,6 +246,8 @@ fn setOption(config: *Config, section: Section, key: []const u8, value: []const 
             config.turbo = speed;
         } else if (eql(u8, key, "turbo_maintenir")) {
             config.turbo_hold = parseBool(value) orelse return "turbo_maintenir : oui ou non";
+        } else if (eql(u8, key, "correction_couleurs")) {
+            config.color_correction = parseBool(value) orelse return "correction_couleurs : oui ou non";
         } else return "option inconnue dans [affichage]",
 
         .palette => if (eql(u8, key, "nom")) {
@@ -289,6 +298,7 @@ fn expectConfigEqual(expected: Config, actual: Config) !void {
     try testing.expectEqual(expected.fullscreen, actual.fullscreen);
     try testing.expectEqual(expected.turbo, actual.turbo);
     try testing.expectEqual(expected.turbo_hold, actual.turbo_hold);
+    try testing.expectEqual(expected.color_correction, actual.color_correction);
     try testing.expectEqual(expected.palette, actual.palette);
     try testing.expectEqual(expected.custom, actual.custom);
     for (expected.key_names.values, actual.key_names.values) |e, a| try testing.expectEqualStrings(e, a);
@@ -317,6 +327,7 @@ test "write : chaque option modifiée se relit à l'identique" {
         .fullscreen = true,
         .turbo = 16,
         .turbo_hold = false,
+        .color_correction = false,
         .palette = .pocket,
         .custom = .{ palette.rgb(0x010203), palette.rgb(0xA0B0C0), palette.rgb(0xFFFFFF), palette.rgb(0) },
     };
@@ -341,7 +352,7 @@ test "parse : options modifiées, espaces et fins de ligne Windows" {
     const config = parse(
         "[systeme]\nmodele = dmg\n" ++
             "[son]\r\n  volume=35 \r\nmuet = OUI\r\n" ++
-            "[ affichage ]\nechelle = 3\nplein_ecran = 1\nturbo = 4\nturbo_maintenir = non\n" ++
+            "[ affichage ]\nechelle = 3\nplein_ecran = 1\nturbo = 4\nturbo_maintenir = non\ncorrection_couleurs = non\n" ++
             "[palette]\nnom = perso\nperso = #000000, 111111 222222 FFFFFF\n" ++
             "[touches]\na = Space\nturbo = Left Shift\n",
         &warnings,
@@ -354,6 +365,7 @@ test "parse : options modifiées, espaces et fins de ligne Windows" {
     try testing.expect(config.fullscreen);
     try testing.expectEqual(@as(u8, 4), config.turbo);
     try testing.expect(!config.turbo_hold);
+    try testing.expect(!config.color_correction);
     try testing.expectEqual(palette.Palette.perso, config.palette);
     try testing.expectEqual(palette.rgb(0x111111), config.custom[1]);
     try testing.expectEqual(palette.rgb(0xFFFFFF), config.custom[3]);
