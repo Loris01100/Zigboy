@@ -479,6 +479,7 @@ fn testBusCgb(buf: *[32 * 1024]u8) !Bus {
     var bus = try testBus(buf);
     bus.model = .cgb;
     bus.ppu.cgb = true;
+    bus.apu.cgb = true;
     return bus;
 }
 

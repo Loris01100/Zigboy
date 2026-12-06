@@ -299,6 +299,10 @@ pub const Apu = struct {
     regs: [0x16]u8 = post_boot_regs,
     /// NR52 bit 7. Éteint, l'APU se tait et ignore les écritures.
     powered: bool = true,
+    /// Game Boy Color : l'extinction remet aussi les compteurs de longueur
+    /// à zéro, et NRx1 ne s'écrit plus tant que l'APU est éteint. Découle
+    /// du modèle : non sauvegardé.
+    cgb: bool = false,
     /// Prochain pas du séquenceur de trames (0..7).
     frame_step: u3 = 0,
     // Après la ROM de boot, le canal 1 est encore allumé, volume à 0.
@@ -335,19 +339,29 @@ pub const Apu = struct {
     /// Échantillons perdus faute de place dans `sample_buf`.
     dropped_samples: u64 = 0,
 
-    /// Champs de la sortie audio : propres au frontend (fréquence,
-    /// filtre, tampon), pas à l'état de la machine. Non sauvegardés.
-    const output_fields: []const []const u8 = &.{
-        "sample_rate", "phase",     "sums",       "sum_count",  "hpf_factor",
-        "hpf_left",    "hpf_right", "sample_buf", "sample_len", "dropped_samples",
+    /// Champs non sauvegardés : `cgb`, qui découle du modèle, et ceux de
+    /// la sortie audio, propres au frontend (fréquence, filtre, tampon),
+    /// pas à l'état de la machine.
+    const unsaved: []const []const u8 = &.{
+        "cgb",
+        "sample_rate",
+        "phase",
+        "sums",
+        "sum_count",
+        "hpf_factor",
+        "hpf_left",
+        "hpf_right",
+        "sample_buf",
+        "sample_len",
+        "dropped_samples",
     };
 
     pub fn serialize(self: *const Apu, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try state.writeFields(w, self, output_fields);
+        try state.writeFields(w, self, unsaved);
     }
 
     pub fn deserialize(self: *Apu, r: *std.Io.Reader) state.ReadError!void {
-        try state.readFields(r, self, output_fields);
+        try state.readFields(r, self, unsaved);
     }
 
     pub fn read(self: *const Apu, addr: u16) u8 {
@@ -372,7 +386,7 @@ pub const Apu = struct {
         switch (addr) {
             0xFF10...0xFF25 => if (self.powered)
                 self.writeRegister(addr - 0xFF10, value)
-            else
+            else if (!self.cgb)
                 self.writeLengthPoweredOff(addr - 0xFF10, value),
             0xFF26 => self.setPower(value & 0x80 != 0),
             0xFF27...0xFF2F => {},
@@ -438,7 +452,7 @@ pub const Apu = struct {
     }
 
     /// Sur DMG, les compteurs de longueur restent accessibles quand
-    /// l'APU est éteint (sans la forme d'onde des carrés).
+    /// l'APU est éteint (sans la forme d'onde des carrés). Pas sur GBC.
     fn writeLengthPoweredOff(self: *Apu, i: usize, value: u8) void {
         switch (i) {
             nr11 => self.square1.length.counter = 64 - @as(u16, value & 0x3F),
@@ -517,7 +531,7 @@ pub const Apu = struct {
         // Extinction : tous les registres à 0 et les canaux éteints. La
         // RAM d'onde et (sur DMG) les compteurs de longueur survivent.
         @memset(&self.regs, 0);
-        const lengths = [4]u16{
+        const lengths: [4]u16 = if (self.cgb) @splat(0) else .{
             self.square1.length.counter,
             self.square2.length.counter,
             self.wave.length.counter,
@@ -698,6 +712,18 @@ test "extinction : registres effacés et écritures ignorées, sauf la RAM d'ond
     try testing.expectEqual(@as(u8, 0x12), apu.read(0xFF30));
     apu.write(0xFF3F, 0x34);
     try testing.expectEqual(@as(u8, 0x34), apu.read(0xFF3F));
+}
+
+test "extinction : la longueur survit sur DMG, pas sur GBC" {
+    for ([_]bool{ false, true }) |cgb| {
+        var apu = freshApu();
+        apu.cgb = cgb;
+        apu.write(0xFF20, 0x30); // NR41 : longueur 64 - 0x30 = 16
+        apu.write(0xFF26, 0x00);
+        // Éteint, NR41 ne s'écrit que sur DMG.
+        apu.write(0xFF20, 0x3F);
+        try testing.expectEqual(@as(u16, if (cgb) 0 else 1), apu.noise.length.counter);
+    }
 }
 
 test "trigger : le canal s'allume, sa longueur l'éteint" {

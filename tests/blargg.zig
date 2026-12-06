@@ -139,7 +139,9 @@ fn runBlarggMemory(path: []const u8) !void {
 
     const gameboy = try allocator.create(gb.GameBoy);
     defer allocator.destroy(gameboy);
-    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
+    // Les ROMs cgb_sound se déclarent GBC (0x0143) : le modèle suit l'en-tête.
+    const model = gb.Model.detect((try gb.cartridge.Header.parse(rom)).cgb_flag);
+    gameboy.* = gb.GameBoy.initModel(try gb.Cartridge.init(rom), model);
     const ram = gameboy.bus.cart.ram();
 
     var cycles: u64 = 0;
@@ -198,4 +200,38 @@ test "dmg_sound 08-len ctr during power" {
 }
 test "dmg_sound 11-regs after power" {
     try runBlarggMemory(rom_dir ++ "dmg_sound/rom_singles/11-regs after power.gb");
+}
+
+// --- cgb_sound -------------------------------------------------------------
+//
+// Les mêmes tests en mode GBC. 08 et 11 diffèrent de la DMG : l'extinction
+// y efface les compteurs de longueur. 09, 10 et 12 restent de côté, pour la
+// même raison que sur DMG.
+
+test "cgb_sound 01-registers" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/01-registers.gb");
+}
+test "cgb_sound 02-len ctr" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/02-len ctr.gb");
+}
+test "cgb_sound 03-trigger" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/03-trigger.gb");
+}
+test "cgb_sound 04-sweep" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/04-sweep.gb");
+}
+test "cgb_sound 05-sweep details" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/05-sweep details.gb");
+}
+test "cgb_sound 06-overflow on trigger" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/06-overflow on trigger.gb");
+}
+test "cgb_sound 07-len sweep period sync" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/07-len sweep period sync.gb");
+}
+test "cgb_sound 08-len ctr during power" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/08-len ctr during power.gb");
+}
+test "cgb_sound 11-regs after power" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/11-regs after power.gb");
 }

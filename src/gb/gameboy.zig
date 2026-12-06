@@ -51,6 +51,7 @@ pub const GameBoy = struct {
         var b = Bus.init(cart);
         b.model = which;
         b.ppu.cgb = which == .cgb;
+        b.apu.cgb = which == .cgb;
         return .{ .cpu = Cpu.initModel(which), .bus = b };
     }
 
