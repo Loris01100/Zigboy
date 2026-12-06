@@ -33,6 +33,11 @@
 //! qu'une source le tient à 1, une autre source qui s'allume ne déclenche
 //! rien : c'est le « STAT blocking ».
 //!
+//! En mode GBC (`cgb`), la ligne va dans `color_framebuffer`. Chaque
+//! case des tilemaps a un octet d'attributs dans la banque 1 de la VRAM
+//! (palette, banque de la tuile, retournements, priorité), et LCDC bit 0
+//! ne masque plus le fond.
+//!
 //! Écran éteint (LCDC bit 7 = 0) : LY = 0, mode 0, le PPU ne bouge plus.
 //! Au rallumage, il repart du dot 0 de la ligne 0.
 //!
@@ -133,6 +138,29 @@ const Sprite = struct {
     }
 };
 
+/// Octet d'attributs d'une case de tilemap (GBC) : à la même place que
+/// le numéro de tuile, mais dans la banque 1 de la VRAM.
+const TileAttrs = packed struct(u8) {
+    /// Palette couleur du fond (BCPD), de 0 à 7.
+    palette: u3,
+    /// Banque de VRAM où lire la tuile.
+    bank: u1,
+    _unused: u1,
+    x_flip: bool,
+    y_flip: bool,
+    /// Les couleurs 1 à 3 de la tuile passent devant les sprites.
+    priority: bool,
+};
+
+/// Un pixel du fond ou de la fenêtre en mode GBC, avant palette. Les
+/// sprites (étape 5) auront besoin de `color` et `priority` pour savoir
+/// s'ils passent devant.
+const BgPixel = struct {
+    color: u2 = 0,
+    palette: u3 = 0,
+    priority: bool = false,
+};
+
 /// Couleur de la GBC : 5 bits par composante, rouge dans les bits 0-4,
 /// vert dans 5-9, bleu dans 10-14.
 pub const Rgb555 = u15;
@@ -193,6 +221,10 @@ pub const Ppu = struct {
     /// VBK (0xFF4F) : la banque de VRAM que voit le CPU. Reste à 0 en
     /// mode DMG, où le bus ignore le registre.
     vram_bank: u1 = 0,
+    /// Mode GBC : rendu dans `color_framebuffer`, avec les attributs de
+    /// tuiles. Fixé par `GameBoy.initModel`, comme `Bus.model`, et pas
+    /// dans les sauvegardes d'état.
+    cgb: bool = false,
     /// OAM (0xFE00..0xFE9F), indexée depuis 0 : 40 sprites × 4 octets.
     oam: [oam_size]u8 = @splat(0),
 
@@ -259,13 +291,14 @@ pub const Ppu = struct {
     obj_palettes: ColorPalettes = .{ .data = @splat(0) },
 
     /// Tout, framebuffer compris : après un chargement, l'écran montre
-    /// l'image de la sauvegarde sans attendre la frame suivante.
+    /// l'image de la sauvegarde sans attendre la frame suivante. Sauf
+    /// `cgb`, qui découle du modèle.
     pub fn serialize(self: *const Ppu, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try state.write(w, self);
+        try state.writeFields(w, self, &.{"cgb"});
     }
 
     pub fn deserialize(self: *Ppu, r: *std.Io.Reader) state.ReadError!void {
-        try state.read(r, self);
+        try state.readFields(r, self, &.{"cgb"});
     }
 
     /// Index dans `vram` de l'adresse CPU `addr` (0x8000..0x9FFF), dans
@@ -385,21 +418,35 @@ pub const Ppu = struct {
         }
     }
 
-    /// Dessine la ligne LY dans le framebuffer.
+    /// Dessine la ligne LY dans le framebuffer (`color_framebuffer` en
+    /// mode GBC).
     pub fn renderLine(self: *Ppu) void {
+        if (self.ly == self.wy) self.wy_triggered = true;
+        if (self.cgb) return self.renderLineCgb();
         const row = &self.framebuffer[self.ly];
         // Indices de couleur (avant BGP) du fond et de la fenêtre : la
         // priorité des sprites se décide sur eux, pas sur la teinte.
         // DMG : LCDC bit 0 = 0, couleur 0 partout, sprites par-dessus.
         var bg_colors: [screen_width]u2 = @splat(0);
-        if (self.ly == self.wy) self.wy_triggered = true;
-        if (self.lcdc & lcdc_bg_enable != 0) self.renderBackground(&bg_colors);
+        if (self.lcdc & lcdc_bg_enable != 0) self.renderBackground(u2, &bg_colors);
         for (row, bg_colors) |*pixel, color| pixel.* = applyPalette(self.bgp, color);
         if (self.lcdc & lcdc_obj_enable != 0) self.renderSprites(row, &bg_colors);
     }
 
-    /// Fond puis fenêtre de la ligne LY, en indices de couleur.
-    fn renderBackground(self: *Ppu, colors: *[screen_width]u2) void {
+    /// La ligne LY en mode GBC. Le fond est toujours dessiné : LCDC
+    /// bit 0 ne le masque plus, il retire seulement sa priorité sur les
+    /// sprites (étape 5, comme les sprites eux-mêmes).
+    fn renderLineCgb(self: *Ppu) void {
+        var bg: [screen_width]BgPixel = undefined;
+        self.renderBackground(BgPixel, &bg);
+        for (&self.color_framebuffer[self.ly], bg) |*pixel, p| {
+            pixel.* = self.bg_palettes.color(p.palette, p.color);
+        }
+    }
+
+    /// Fond puis fenêtre de la ligne LY : indices de couleur (`u2`) en
+    /// DMG, `BgPixel` en GBC.
+    fn renderBackground(self: *Ppu, comptime Pixel: type, colors: *[screen_width]Pixel) void {
         // Premier pixel de l'écran couvert par la fenêtre. WX < 7 : elle
         // déborde à gauche et commence en x = 0, ses 7 − WX premières
         // colonnes cachées. WX > 166 : hors de l'écran.
@@ -416,9 +463,9 @@ pub const Ppu = struct {
             color.* = if (window_shown and x >= window_start)
                 // Colonne de la fenêtre : x − (WX − 7), sans passer par un
                 // nombre négatif quand WX < 7.
-                self.mapColor(window_map, @intCast(x + 7 - self.wx), self.window_line)
+                self.mapPixel(Pixel, window_map, @intCast(x + 7 - self.wx), self.window_line)
             else
-                self.mapColor(bg_map, @as(u8, @intCast(x)) +% self.scx, bg_y);
+                self.mapPixel(Pixel, bg_map, @as(u8, @intCast(x)) +% self.scx, bg_y);
         }
         if (window_shown) self.window_line +%= 1;
     }
@@ -495,12 +542,27 @@ pub const Ppu = struct {
         self.window_line = 0;
     }
 
-    /// Indice de couleur (0 à 3, avant palette) du pixel (x, y) d'une
-    /// carte de tuiles (fond ou fenêtre) commençant en `map_base`.
-    fn mapColor(self: *const Ppu, map_base: u16, x: u8, y: u8) u2 {
+    /// Le pixel (x, y) d'une carte de tuiles (fond ou fenêtre)
+    /// commençant en `map_base`.
+    ///   - DMG (`u2`) : son indice de couleur (0 à 3, avant palette).
+    ///   - GBC (`BgPixel`) : la case de la carte a aussi un octet
+    ///     d'attributs dans la banque 1, qui donne la palette, la banque
+    ///     de la tuile, ses retournements et sa priorité.
+    fn mapPixel(self: *const Ppu, comptime Pixel: type, map_base: u16, x: u8, y: u8) Pixel {
         // La carte fait 32 × 32 tuiles de 8 × 8 pixels.
-        const tile_index = self.vram[map_base + @as(u16, y / 8) * 32 + x / 8];
-        return self.tilePixel(self.tileAddress(tile_index), x % 8, y % 8);
+        const offset = map_base + @as(u16, y / 8) * 32 + x / 8;
+        const tile_addr = self.tileAddress(self.vram[offset]);
+        if (Pixel == u2) return self.tilePixel(tile_addr, x % 8, y % 8);
+
+        const attrs: TileAttrs = @bitCast(self.vram[vram_size + offset]);
+        const col = if (attrs.x_flip) 7 - x % 8 else x % 8;
+        const row = if (attrs.y_flip) 7 - y % 8 else y % 8;
+        const bank_base = @as(u16, attrs.bank) * vram_size;
+        return .{
+            .color = self.tilePixel(bank_base + tile_addr, col, row),
+            .palette = attrs.palette,
+            .priority = attrs.priority,
+        };
     }
 
     /// Adresse (dans la VRAM) des 16 octets d'une tuile, selon LCDC bit 4.
@@ -1343,4 +1405,98 @@ test "sprites : caché derrière le fond, il cache aussi ceux de priorité plus 
     try expectEqual(@as(u2, 1), ppu.framebuffer[0][3]);
     // Au pixel 8, seul le sprite 1 couvre : il est visible.
     try expectEqual(@as(u2, 3), ppu.framebuffer[0][8]);
+}
+
+// --- Fond et fenêtre en couleur (GBC) ----------------------------------------
+
+const black: Rgb555 = 0;
+const red: Rgb555 = 0x001F;
+const green: Rgb555 = 0x03E0;
+const blue: Rgb555 = 0x7C00;
+
+/// PPU en mode GBC avec le LCDC donné. La palette 3 du fond vaut noir,
+/// rouge, vert, bleu (couleurs 0 à 3) ; les autres restent blanches.
+fn cgbPpu(lcdc: u8) Ppu {
+    var ppu: Ppu = .{ .cgb = true };
+    ppu.lcdc = lcdc;
+    for ([_]Rgb555{ black, red, green, blue }, 0..) |c, n| {
+        std.mem.writeInt(u16, ppu.bg_palettes.data[24 + n * 2 ..][0..2], c, .little);
+    }
+    return ppu;
+}
+
+test "fond GBC : palette donnée par l'attribut de la case" {
+    var ppu = cgbPpu(0x91);
+    writeTestTile(&ppu, 0x0010);
+    ppu.vram[0x1800] = 1; // case (0, 0) : tuile 1...
+    ppu.vram[vram_size + 0x1800] = 3; // ... palette 3
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ black, red, green, blue, black, red, green, blue }, ppu.color_framebuffer[0][0..8]);
+    // Case (1, 0) : tuile 0, vide, palette 0 blanche.
+    try expectEqual(white, ppu.color_framebuffer[0][8]);
+    // Le framebuffer DMG n'est pas touché.
+    try expectEqual(@as(u2, 0), ppu.framebuffer[0][1]);
+}
+
+test "fond GBC : bit 3 de l'attribut, tuile lue dans la banque 1" {
+    var ppu = cgbPpu(0x91);
+    writeTestTile(&ppu, vram_size + 0x0010); // tuile 1 de la banque 1
+    ppu.vram[0x1800] = 1;
+    ppu.vram[vram_size + 0x1800] = 0x08 | 3;
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ black, red, green, blue }, ppu.color_framebuffer[0][0..4]);
+
+    // Sans le bit 3, c'est la tuile 1 de la banque 0, vide.
+    ppu.vram[vram_size + 0x1800] = 3;
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ black, black, black, black }, ppu.color_framebuffer[0][0..4]);
+}
+
+test "fond GBC : retournements horizontal et vertical" {
+    var ppu = cgbPpu(0x91);
+    writeTestTile(&ppu, 0x0010);
+    writeRowsTile(&ppu, 0x0020); // lignes 0, 1, 2 : couleurs 3, 2, 1
+    ppu.vram[0x1800] = 1;
+    ppu.vram[0x1801] = 2;
+    ppu.vram[vram_size + 0x1800] = 0x20 | 3; // tuile 1 retournée en X
+    ppu.vram[vram_size + 0x1801] = 0x40 | 3; // tuile 2 retournée en Y
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ blue, green, red, black }, ppu.color_framebuffer[0][0..4]);
+    // Ligne 0 de la tuile 2 retournée = sa ligne 7, couleur 0.
+    try expectEqual(black, ppu.color_framebuffer[0][8]);
+    ppu.ly = 7; // sa ligne 0, couleur 3
+    ppu.renderLine();
+    try expectEqual(blue, ppu.color_framebuffer[7][8]);
+}
+
+test "fond GBC : LCDC bit 0 à 0 ne masque pas le fond" {
+    var ppu = cgbPpu(0x90);
+    writeTestTile(&ppu, 0x0010);
+    ppu.vram[0x1800] = 1;
+    ppu.vram[vram_size + 0x1800] = 3;
+    ppu.renderLine();
+    try expectEqualSlices(Rgb555, &.{ black, red, green, blue }, ppu.color_framebuffer[0][0..4]);
+}
+
+test "fenêtre GBC : attributs lus dans sa propre tilemap" {
+    // Fond : carte 0x9800, tuile 0 palette 0 (blanc). Fenêtre : carte
+    // 0x9C00, tuile 1 palette 3, à partir de x = 8.
+    var ppu = cgbPpu(0xF1);
+    writeTestTile(&ppu, 0x0010);
+    ppu.vram[0x1C00] = 1;
+    ppu.vram[vram_size + 0x1C00] = 3;
+    ppu.wx = 15;
+    ppu.renderLine();
+    try expectEqual(white, ppu.color_framebuffer[0][7]);
+    try expectEqualSlices(Rgb555, &.{ black, red, green, blue }, ppu.color_framebuffer[0][8..12]);
+}
+
+test "mode DMG : les attributs de la banque 1 et color_framebuffer ignorés" {
+    var ppu = testPpu(0x91);
+    writeTestTile(&ppu, 0x0010);
+    ppu.vram[0x1800] = 1;
+    ppu.vram[vram_size + 0x1800] = 0x20 | 3; // retournement ignoré
+    ppu.renderLine();
+    try expectEqualSlices(u2, &.{ 0, 1, 2, 3 }, ppu.framebuffer[0][0..4]);
+    try expectEqual(white, ppu.color_framebuffer[0][1]);
 }

@@ -309,6 +309,7 @@ test "echo RAM : une écriture en 0xC010 se relit en 0xE010" {
 fn testBusCgb(buf: *[32 * 1024]u8) !Bus {
     var bus = try testBus(buf);
     bus.model = .cgb;
+    bus.ppu.cgb = true;
     return bus;
 }
 

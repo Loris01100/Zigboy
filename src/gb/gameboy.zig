@@ -50,6 +50,7 @@ pub const GameBoy = struct {
     pub fn initModel(cart: Cartridge, which: Model) GameBoy {
         var b = Bus.init(cart);
         b.model = which;
+        b.ppu.cgb = which == .cgb;
         return .{ .cpu = Cpu.initModel(which), .bus = b };
     }
 
