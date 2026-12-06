@@ -91,8 +91,10 @@ test "serial boot_sclk_align-dmgABCmgb" {
     try runMooneye(rom_dir ++ "acceptance/serial/boot_sclk_align-dmgABCmgb.gb");
 }
 
-// multicart_rom_8Mb vise une cartouche multi-jeux au câblage particulier
-// (MBC1M) : laissée de côté pour l'instant.
+// Cartouche multi-jeux MBC1M, reconnue par `Mbc1.isMulticart`.
+test "mbc1 multicart_rom_8Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc1/multicart_rom_8Mb.gb");
+}
 
 test "mbc1 bits_bank1" {
     try runMooneye(rom_dir ++ "emulator-only/mbc1/bits_bank1.gb");

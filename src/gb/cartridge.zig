@@ -33,6 +33,15 @@ const ram_size_addr = 0x0149;
 const checksum_addr = 0x014D;
 const header_end = 0x0150;
 
+/// Logo Nintendo en 0x0104..0x0133, vérifié par la ROM de boot.
+const logo_addr = 0x0104;
+const logo = [48]u8{
+    0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83,
+    0x00, 0x0C, 0x00, 0x0D, 0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
+    0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99, 0xBB, 0xBB, 0x67, 0x63,
+    0x6E, 0x0E, 0xEC, 0xCC, 0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+};
+
 pub const Header = struct {
     /// Titre sans les 0 de remplissage. Pointe dans la ROM.
     title: []const u8,
@@ -135,6 +144,10 @@ const ram_bank_size = 0x2000;
 ///   0x4000..0x5FFF  bank2 : 2 bits, bits 5-6 de la banque ROM ou banque RAM
 ///   0x6000..0x7FFF  mode : 0 = bank2 ne sert qu'en 0x4000..0x7FFF,
 ///                   1 = bank2 s'applique aussi à 0x0000..0x3FFF et à la RAM
+///
+/// MBC1M (cartouches multi-jeux de 1 Mio, voir `isMulticart`) : le bit 4
+/// de bank1 n'est pas câblé et bank2 donne les bits 4-5 du numéro de
+/// banque. Chaque jeu tient ainsi dans 16 banques, choisies par bank2.
 pub const Mbc1 = struct {
     pub const max_ram_size = 4 * ram_bank_size;
 
@@ -148,9 +161,24 @@ pub const Mbc1 = struct {
     bank1: u5 = 1,
     bank2: u2 = 0,
     mode: u1 = 0,
+    /// Câblage MBC1M. Tiré de la ROM : pas écrit dans les états.
+    multicart: bool,
 
     pub fn init(rom: []const u8, ram_size: usize) Mbc1 {
-        return .{ .rom = rom, .ram_size = @min(ram_size, max_ram_size) };
+        return .{
+            .rom = rom,
+            .ram_size = @min(ram_size, max_ram_size),
+            .multicart = isMulticart(rom),
+        };
+    }
+
+    /// L'en-tête ne distingue pas une MBC1M d'une MBC1. On la reconnaît
+    /// comme les autres émulateurs : 1 Mio de ROM, et le logo Nintendo
+    /// (0x0104..0x0133) répété au début du deuxième jeu, en banque 0x10.
+    pub fn isMulticart(rom: []const u8) bool {
+        if (rom.len != 64 * rom_bank_size) return false;
+        return std.mem.eql(u8, rom[logo_addr..][0..logo.len], &logo) and
+            std.mem.eql(u8, rom[0x10 * rom_bank_size + logo_addr ..][0..logo.len], &logo);
     }
 
     pub fn read(self: *const Mbc1, addr: u16) u8 {
@@ -183,12 +211,19 @@ pub const Mbc1 = struct {
 
     /// Banque vue en 0x0000..0x3FFF.
     fn lowBank(self: *const Mbc1) usize {
-        return if (self.mode == 0) 0 else @as(usize, self.bank2) << 5;
+        return if (self.mode == 0) 0 else self.bank2Bits();
     }
 
-    /// Banque vue en 0x4000..0x7FFF.
+    /// Banque vue en 0x4000..0x7FFF. La règle « 0 devient 1 » a porté sur
+    /// les 5 bits : en MBC1M, écrire 0x10 donne la banque 0 du jeu.
     fn highBank(self: *const Mbc1) usize {
-        return (@as(usize, self.bank2) << 5) | self.bank1;
+        const low: usize = if (self.multicart) self.bank1 & 0x0F else self.bank1;
+        return self.bank2Bits() | low;
+    }
+
+    /// bank2 à sa place dans le numéro de banque ROM.
+    fn bank2Bits(self: *const Mbc1) usize {
+        return @as(usize, self.bank2) << if (self.multicart) 4 else 5;
     }
 
     fn readRom(self: *const Mbc1, bank: usize, offset: u16) u8 {
@@ -576,13 +611,13 @@ pub const Cartridge = union(enum) {
 
     /// Champs du contrôleur jamais écrits tels quels : la ROM (une slice,
     /// et elle ne change pas), la taille de RAM et le rumble (tirés de
-    /// l'en-tête), la RAM (écrite à part, sur sa taille utile seulement)
+    /// l'en-tête, `multicart` de la ROM), la RAM (écrite à part, sur sa taille utile seulement)
     /// et `ram_dirty`, qui concerne le .sav et pas la machine : charger
     /// un état ne réécrit pas le .sav tant que le jeu n'a pas sauvegardé.
     /// `has_rtc` vient aussi de l'en-tête ; `rtc` est écrite à part, en
     /// fin de fichier (`serializeRtc`), pour que les états en version 4
     /// restent lisibles.
-    const unsaved: []const []const u8 = &.{ "rom", "ram_size", "ram", "ram_dirty", "rumble", "has_rtc", "rtc" };
+    const unsaved: []const []const u8 = &.{ "rom", "ram_size", "ram", "ram_dirty", "rumble", "has_rtc", "rtc", "multicart" };
 
     /// Le type de contrôleur, ses registres, puis la RAM externe.
     pub fn serialize(self: *const Cartridge, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -850,6 +885,42 @@ test "MBC1 : numéro de banque masqué selon la taille de la ROM" {
     try std.testing.expectEqual(@as(u8, 2), cart.read(0x4000));
     cart.write(0x6000, 1);
     try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+}
+
+test "MBC1M : détection par le logo répété en banque 0x10" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 64, 0x01, 0x00); // 1 Mio
+    defer allocator.free(rom);
+    // Sans logo (ROM remplie de 0) : MBC1 ordinaire.
+    try std.testing.expect(!Mbc1.isMulticart(rom));
+    @memcpy(rom[logo_addr..][0..logo.len], &logo);
+    try std.testing.expect(!Mbc1.isMulticart(rom));
+    @memcpy(rom[0x10 * rom_bank_size + logo_addr ..][0..logo.len], &logo);
+    try std.testing.expect(Mbc1.isMulticart(rom));
+    // Une autre taille n'est jamais une MBC1M.
+    try std.testing.expect(!Mbc1.isMulticart(rom[0 .. 32 * rom_bank_size]));
+}
+
+test "MBC1M : bank2 donne les bits 4-5, le bit 4 de bank1 est ignoré" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 64, 0x01, 0x00);
+    defer allocator.free(rom);
+    var mbc = Mbc1.init(rom, 0);
+    mbc.multicart = true;
+
+    mbc.write(0x2000, 0x03);
+    mbc.write(0x4000, 0x02);
+    try std.testing.expectEqual(@as(u8, 0x23), mbc.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 0x00), mbc.read(0x0000)); // mode 0
+    mbc.write(0x6000, 0x01);
+    try std.testing.expectEqual(@as(u8, 0x20), mbc.read(0x0000)); // mode 1
+
+    // 0x10 n'est pas 0 sur 5 bits : pas de « 0 devient 1 », banque 0x20.
+    mbc.write(0x2000, 0x10);
+    try std.testing.expectEqual(@as(u8, 0x20), mbc.read(0x4000));
+    // 0x13 : le bit 4 est perdu, banque 0x23.
+    mbc.write(0x2000, 0x13);
+    try std.testing.expectEqual(@as(u8, 0x23), mbc.read(0x4000));
 }
 
 test "MBC1 : RAM désactivée par défaut" {
