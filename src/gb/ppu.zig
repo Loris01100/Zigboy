@@ -241,8 +241,8 @@ pub const Ppu = struct {
     cgb: bool = false,
     /// OPRI (0xFF6C, GBC) bit 0 : 0 = entre sprites, l'ordre de l'OAM
     /// décide ; 1 = X d'abord, comme sur DMG. Le boot ROM de la GBC le met
-    /// à 0 pour un jeu GBC. Pas dans les sauvegardes d'état (pas encore :
-    /// étape 9), car aucun jeu ne le change.
+    /// à 0 pour un jeu GBC. Sauvegardé par `Bus.serializeCgb` (il est
+    /// arrivé avec la version 4 du format).
     opri: u1 = 0,
     /// OAM (0xFE00..0xFE9F), indexée depuis 0 : 40 sprites × 4 octets.
     oam: [oam_size]u8 = @splat(0),
@@ -311,7 +311,7 @@ pub const Ppu = struct {
 
     /// Tout, framebuffer compris : après un chargement, l'écran montre
     /// l'image de la sauvegarde sans attendre la frame suivante. Sauf
-    /// `cgb`, qui découle du modèle, et `opri`.
+    /// `cgb`, qui découle du modèle, et `opri` (voir `Bus.serializeCgb`).
     pub fn serialize(self: *const Ppu, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try state.writeFields(w, self, unsaved);
     }

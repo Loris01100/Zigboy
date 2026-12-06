@@ -29,7 +29,7 @@ const Reader = std.Io.Reader;
 /// Les 4 premiers octets d'un fichier d'état.
 pub const magic = "ZGBS";
 /// Version du format, à augmenter à chaque changement de l'état sauvegardé.
-pub const version: u16 = 3;
+pub const version: u16 = 4;
 
 pub const ReadError = Reader.Error || error{InvalidState};
 

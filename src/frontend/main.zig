@@ -250,6 +250,7 @@ const States = struct {
             return switch (err) {
                 error.WrongRom => "etat d'une autre ROM",
                 error.UnsupportedVersion => "etat d'une autre version",
+                error.WrongModel => "etat d'un autre modele",
                 else => "etat invalide",
             };
         };

@@ -59,7 +59,8 @@ pub const Cpu = struct {
     /// STOP : mode basse consommation jusqu'à un appui sur un bouton.
     stopped: bool,
     /// GBC : M-cycles d'arrêt qui restent après un changement de vitesse
-    /// (voir STOP). Pas dans les sauvegardes d'état.
+    /// (voir STOP). Sauvegardé à part, à la fin du fichier (version 4,
+    /// voir `GameBoy.saveState`).
     speed_switch_pause: u16 = 0,
 
     /// Durée totale d'un changement de vitesse, STOP compris : le CPU

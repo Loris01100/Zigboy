@@ -75,8 +75,13 @@ pub const GameBoy = struct {
     }
 
     // --- Sauvegardes d'état ----------------------------------------------
-    // Fichier : "ZGBS", version (u16), CRC-32 de la ROM (u32), puis le CPU
-    // et le bus (voir les `serialize` de chaque composant et state.zig).
+    // Fichier : "ZGBS", version (u16), CRC-32 de la ROM (u32), modèle
+    // (u8), puis le CPU, le bus, et enfin ce qu'a ajouté la GBC : la pause
+    // du changement de vitesse (u16) et `Bus.serializeCgb` (voir les
+    // `serialize` de chaque composant et state.zig).
+    //
+    // La version 3, sans modèle ni partie GBC, se charge encore, mais
+    // seulement en mode DMG : en GBC, il manquerait la vitesse et le HDMA.
     // Comme pour le .sav, le cœur ne touche pas au disque : le frontend
     // fournit où écrire et les octets à relire.
 
@@ -86,8 +91,11 @@ pub const GameBoy = struct {
         try w.writeAll(state.magic);
         try w.writeInt(u16, state.version, .little);
         try w.writeInt(u32, self.bus.cart.romCrc(), .little);
+        try state.write(w, &self.bus.model);
         try self.cpu.serialize(w);
         try self.bus.serialize(w);
+        try state.write(w, &self.cpu.speed_switch_pause);
+        try self.bus.serializeCgb(w);
     }
 
     /// Recharge un état écrit par `saveState`. Tout ou rien : en cas
@@ -98,14 +106,28 @@ pub const GameBoy = struct {
         var r: std.Io.Reader = .fixed(bytes);
         const head = r.take(state.magic.len) catch return error.NotAState;
         if (!std.mem.eql(u8, head, state.magic)) return error.NotAState;
-        if (try r.takeInt(u16, .little) != state.version) return error.UnsupportedVersion;
+        const version = try r.takeInt(u16, .little);
+        if (version != state.version and version != 3) return error.UnsupportedVersion;
         if (try r.takeInt(u32, .little) != self.bus.cart.romCrc()) return error.WrongRom;
+        if (version == 3) {
+            if (self.bus.model != .dmg) return error.UnsupportedVersion;
+        } else {
+            var saved_model: Model = undefined;
+            try state.read(&r, &saved_model);
+            if (saved_model != self.bus.model) return error.WrongModel;
+        }
 
         const next = try gpa.create(GameBoy);
         defer gpa.destroy(next);
         next.* = self.*;
         try next.cpu.deserialize(&r);
         try next.bus.deserialize(&r);
+        // En version 3 (DMG seulement), ces champs gardent leur valeur :
+        // celle par défaut, qu'ils ne quittent jamais en mode DMG.
+        if (version != 3) {
+            try state.read(&r, &next.cpu.speed_switch_pause);
+            try next.bus.deserializeCgb(&r);
+        }
         if (r.bufferedLen() != 0) return error.InvalidState; // octets en trop
         self.* = next.*;
     }
@@ -118,6 +140,9 @@ pub const LoadStateError = state.ReadError || std.mem.Allocator.Error || error{
     UnsupportedVersion,
     /// Écrit pour une autre ROM.
     WrongRom,
+    /// Écrit dans un autre modèle (DMG ou GBC) : l'option `modele` a
+    /// changé depuis.
+    WrongModel,
 };
 
 /// ROM ONLY de 32 Kio : `program` en 0x0100, le reste à 0 (NOP).
@@ -315,6 +340,115 @@ test "save state : fichier refusé, machine intacte" {
     var other_buf: [32 * 1024]u8 = undefined;
     var other = GameBoy.init(try testRom(&other_buf, &.{ 0x04, 0x18, 0xFD })); // INC B
     try std.testing.expectError(error.WrongRom, other.loadState(allocator, saved));
+}
+
+test "save state GBC : vitesse, HDMA, banques, palettes et OPRI rechargés" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    // INC A ; LD (HL+),A ; JR -4, avec HL en WRAM : écrit sans fin.
+    var gameboy = GameBoy.initModel(try testRom(&buf, &.{ 0x21, 0x00, 0xC0, 0x3C, 0x22, 0x18, 0xFC }), .cgb);
+    const b = &gameboy.bus;
+    b.double_speed = true;
+    b.write(0xFF70, 3); // SVBK
+    b.write(0xFF4F, 1); // VBK
+    b.write(0xFF68, 0x80); // BCPS, auto-incrément
+    b.write(0xFF69, 0x1F);
+    b.write(0xFF6C, 1); // OPRI
+    b.write(0xFF51, 0xC0);
+    b.write(0xFF52, 0x00);
+    b.write(0xFF53, 0x08);
+    b.write(0xFF54, 0x00);
+    b.write(0xFF55, 0x85); // H-Blank, 6 blocs
+    for (0..200) |_| _ = try gameboy.step();
+    try std.testing.expect(b.hdma.active); // encore des blocs à copier
+
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+    for (0..20000) |_| _ = try gameboy.step();
+    const after_run = try saveToSlice(&gameboy);
+    defer allocator.free(after_run);
+    try std.testing.expect(!b.hdma.active);
+
+    try gameboy.loadState(allocator, saved);
+    try std.testing.expect(b.double_speed);
+    try std.testing.expect(b.hdma.active);
+    try std.testing.expectEqual(@as(u8, 0xFB), b.read(0xFF70));
+    try std.testing.expectEqual(@as(u8, 0xFF), b.read(0xFF4F));
+    try std.testing.expectEqual(@as(u8, 0xFF), b.read(0xFF6C));
+    try std.testing.expectEqual(@as(u8, 0xC1), b.read(0xFF68)); // auto-incrément, index 1
+
+    // La suite est identique, copie HDMA comprise.
+    for (0..20000) |_| _ = try gameboy.step();
+    const replayed = try saveToSlice(&gameboy);
+    defer allocator.free(replayed);
+    try std.testing.expectEqualSlices(u8, after_run, replayed);
+}
+
+test "save state : un état GBC refusé en DMG, et inversement" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    const cart = try testRom(&buf, &.{ 0x3C, 0x18, 0xFD });
+    var color = GameBoy.initModel(cart, .cgb);
+    var mono = GameBoy.initModel(cart, .dmg);
+    const color_state = try saveToSlice(&color);
+    defer allocator.free(color_state);
+    const mono_state = try saveToSlice(&mono);
+    defer allocator.free(mono_state);
+    try std.testing.expectError(error.WrongModel, mono.loadState(allocator, color_state));
+    try std.testing.expectError(error.WrongModel, color.loadState(allocator, mono_state));
+    try std.testing.expectEqual(Model.dmg, mono.bus.model);
+}
+
+test "save state : la version 3 se charge encore, en DMG seulement" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    const cart = try testRom(&buf, &.{ 0x3C, 0x18, 0xFD }); // INC A en boucle
+    var gameboy = GameBoy.init(cart);
+    for (0..100) |_| _ = try gameboy.step();
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+
+    // Le même état en version 3 : sans l'octet du modèle (après le CRC,
+    // en 10) ni la partie GBC de la fin.
+    const header = 4 + 2 + 4;
+    const cgb_tail = 2 + 1 + 1 + 1 + (2 + 2 + 1 + 1) + 2 + 1;
+    const v3 = try std.mem.concat(allocator, u8, &.{ saved[0..header], saved[header + 1 .. saved.len - cgb_tail] });
+    defer allocator.free(v3);
+    std.mem.writeInt(u16, v3[4..6], 3, .little);
+
+    const a = gameboy.cpu.a;
+    for (0..100) |_| _ = try gameboy.step();
+    try gameboy.loadState(allocator, v3);
+    try std.testing.expectEqual(a, gameboy.cpu.a);
+    const reloaded = try saveToSlice(&gameboy);
+    defer allocator.free(reloaded);
+    try std.testing.expectEqualSlices(u8, saved, reloaded);
+
+    var color = GameBoy.initModel(cart, .cgb);
+    try std.testing.expectError(error.UnsupportedVersion, color.loadState(allocator, v3));
+}
+
+test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    const cart = try testRom(&buf, &.{ 0x3C, 0x18, 0xFD });
+    var mono = GameBoy.init(cart);
+    const saved = try saveToSlice(&mono);
+    defer allocator.free(saved);
+    // Fin du fichier : pause (2), double_speed, speed_switch_armed,
+    // apu_half_cycle, hdma (src 2, dst 2, length, active), dma_stall (2), opri.
+    const bad = try allocator.dupe(u8, saved);
+    defer allocator.free(bad);
+    bad[bad.len - 12] = 1; // double_speed
+    try std.testing.expectError(error.InvalidState, mono.loadState(allocator, bad));
+
+    var color = GameBoy.initModel(cart, .cgb);
+    const color_state = try saveToSlice(&color);
+    defer allocator.free(color_state);
+    const bad_dst = try allocator.dupe(u8, color_state);
+    defer allocator.free(bad_dst);
+    std.mem.writeInt(u16, bad_dst[bad_dst.len - 7 ..][0..2], 0xA000, .little); // hdma.dst
+    try std.testing.expectError(error.InvalidState, color.loadState(allocator, bad_dst));
 }
 
 test {

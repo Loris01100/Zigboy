@@ -42,8 +42,8 @@ pub const Interrupt = enum(u3) {
 
 pub const Bus = struct {
     cart: Cartridge,
-    /// Fixé par `GameBoy.initModel`, constant ensuite. Pas dans les
-    /// sauvegardes d'état : il découle de la cartouche et des options.
+    /// Fixé par `GameBoy.initModel`, constant ensuite. Écrit dans les
+    /// sauvegardes d'état pour refuser celles d'un autre modèle.
     model: Model = .dmg,
     /// 8 banques de 4 Kio, à la suite. La Game Boy n'utilise que les
     /// banques 0 et 1.
@@ -53,7 +53,7 @@ pub const Bus = struct {
     wram_bank: u3 = 1,
     hram: [0x7F]u8 = @splat(0),
     /// KEY1 (0xFF4D), GBC seulement. Bit 7 : le CPU tourne en double
-    /// vitesse (8 MHz au lieu de 4). Pas encore dans les sauvegardes d'état.
+    /// vitesse (8 MHz au lieu de 4).
     double_speed: bool = false,
     /// KEY1 bit 0 : un changement de vitesse est demandé ; il se fera à la
     /// prochaine instruction STOP (voir `switchSpeed`).
@@ -61,8 +61,7 @@ pub const Bus = struct {
     /// En double vitesse, l'APU avance d'un M-cycle (de vitesse normale)
     /// tous les deux M-cycles du CPU : le M-cycle en attente.
     apu_half_cycle: u1 = 0,
-    /// HDMA (0xFF51..0xFF55), GBC seulement. Pas encore dans les
-    /// sauvegardes d'état.
+    /// HDMA (0xFF51..0xFF55), GBC seulement.
     hdma: Hdma = .{},
     /// M-cycles pendant lesquels le HDMA bloque encore le CPU : le
     /// `GameBoy.step` suivant les fait passer avant la prochaine
@@ -130,6 +129,34 @@ pub const Bus = struct {
         try self.timer.deserialize(r);
         try self.ppu.deserialize(r);
         try self.apu.deserialize(r);
+    }
+
+    /// Ce qu'ajoute la version 4 du format, à la fin du fichier : la
+    /// vitesse, le HDMA et OPRI. Le modèle est dans l'en-tête (voir
+    /// `GameBoy.saveState`).
+    pub fn serializeCgb(self: *const Bus, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try state.write(w, &self.double_speed);
+        try state.write(w, &self.speed_switch_armed);
+        try state.write(w, &self.apu_half_cycle);
+        try state.write(w, &self.hdma);
+        try state.write(w, &self.dma_stall);
+        try state.write(w, &self.ppu.opri);
+    }
+
+    /// Relit ce qu'a écrit `serializeCgb`. `model` doit déjà être fixé :
+    /// en mode DMG, ni double vitesse ni HDMA.
+    pub fn deserializeCgb(self: *Bus, r: *std.Io.Reader) state.ReadError!void {
+        try state.read(r, &self.double_speed);
+        try state.read(r, &self.speed_switch_armed);
+        try state.read(r, &self.apu_half_cycle);
+        try state.read(r, &self.hdma);
+        try state.read(r, &self.dma_stall);
+        try state.read(r, &self.ppu.opri);
+        // Les écritures dans HDMA1-4 gardent ces formes ; une autre
+        // destination ferait sortir `hdmaBlock` de la VRAM.
+        if (self.hdma.src & 0x0F != 0 or self.hdma.dst & 0xE00F != 0x8000) return error.InvalidState;
+        if (self.model == .dmg and (self.double_speed or self.speed_switch_armed or self.hdma.active or self.dma_stall != 0))
+            return error.InvalidState;
     }
 
     pub fn read(self: *Bus, addr: u16) u8 {
