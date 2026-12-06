@@ -222,6 +222,9 @@ pub const Bus = struct {
         const dots: u16 = if (self.double_speed) 2 else 4;
         const irq = self.ppu.tick(@as(u16, m_cycles) * dots);
         self.requestPpuInterrupts(irq);
+        // L'horloge de la cartouche a son propre quartz : comme le PPU,
+        // elle ne va pas plus vite en double vitesse.
+        self.cart.tick(@as(u32, m_cycles) * dots);
         if (irq.hblank and self.hdma.active) self.hdmaBlock();
     }
 

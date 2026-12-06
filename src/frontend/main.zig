@@ -18,6 +18,9 @@
 //!
 //! Cartouche à pile : la RAM est rechargée depuis <rom>.sav au démarrage
 //! et réécrite ~2 s après chaque modification et à la fermeture (save.zig).
+//! L'horloge d'une cartouche MBC3 (Pokémon Or, Argent, Cristal) y est
+//! enregistrée avec l'heure du PC, et rattrape au chargement le temps
+//! passé depuis.
 //!
 //! Sauvegarde d'état : F5 fige toute la machine dans <rom>.state, F9 la
 //! recharge (réglables, aussi dans le menu Jeu).
@@ -108,24 +111,30 @@ pub fn main(init: std.process.Init) !void {
         .cgb => "Game Boy Color",
     }});
 
-    // Sans pile (ou sans RAM), rien à sauvegarder.
+    // Sans pile, ou sans rien à garder (ni RAM ni horloge), pas de .sav.
     var saver: ?Saver = null;
-    if (gameboy.bus.cart.hasBattery() and gameboy.bus.cart.ram().len > 0) {
+    if (gameboy.bus.cart.hasBattery() and gameboy.bus.cart.saveSize() > 0) {
         const sav_path = try save.savePath(arena, path);
-        const loaded = save.load(init.io, std.Io.Dir.cwd(), sav_path, arena, &gameboy.bus.cart) catch |err| {
+        const loaded = save.load(init.io, std.Io.Dir.cwd(), sav_path, arena, &gameboy.bus.cart, save.unixNow(init.io)) catch |err| {
             // On s'arrête plutôt que de jouer sans : la première
             // sauvegarde automatique écraserait ce fichier.
             switch (err) {
                 error.SaveSizeMismatch => std.debug.print(
-                    "{s} refusé : sa taille ne correspond pas à la RAM de la cartouche ({d} octets)\n",
-                    .{ sav_path, gameboy.bus.cart.ram().len },
+                    "{s} refusé : sa taille ne correspond pas à la RAM de la cartouche ({d} octets{s})\n",
+                    .{ sav_path, gameboy.bus.cart.ram().len, if (gameboy.bus.cart.hasRtc()) ", plus 44 ou 48 pour l'horloge" else "" },
                 ),
                 else => std.debug.print("impossible de lire {s} : {s}\n", .{ sav_path, @errorName(err) }),
             }
             std.process.exit(1);
         };
         std.debug.print("Sauvegarde : {s}{s}\n", .{ sav_path, if (loaded) " (chargée)" else " (nouvelle)" });
-        saver = .{ .io = init.io, .path = sav_path, .cart = &gameboy.bus.cart };
+        if (gameboy.bus.cart.hasRtc()) std.debug.print("Horloge de la cartouche : rattrape le temps passé console éteinte\n", .{});
+        saver = .{
+            .io = init.io,
+            .path = sav_path,
+            .cart = &gameboy.bus.cart,
+            .buffer = try arena.alloc(u8, gameboy.bus.cart.saveSize()),
+        };
     }
     // À la fermeture, quelle que soit la sortie de `run` : Échap, croix
     // de la fenêtre ou erreur.
@@ -199,12 +208,15 @@ const Saver = struct {
     io: std.Io,
     path: []const u8,
     cart: *gb.Cartridge,
+    /// De quoi préparer le contenu du fichier (`saveSize` octets).
+    buffer: []u8,
     auto: save.AutoSave = .{},
 
     /// Écrit le fichier. Un échec est signalé sans arrêter le jeu : la RAM
     /// reste en attente et sera réessayée à la prochaine échéance.
     fn write(self: *Saver) void {
-        save.write(self.io, std.Io.Dir.cwd(), self.path, self.cart.ram()) catch |err| {
+        const bytes = self.cart.saveFile(save.unixNow(self.io), self.buffer);
+        save.write(self.io, std.Io.Dir.cwd(), self.path, bytes) catch |err| {
             std.debug.print("impossible d'écrire {s} : {s}\n", .{ self.path, @errorName(err) });
             return;
         };

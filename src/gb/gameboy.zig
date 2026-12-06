@@ -77,11 +77,14 @@ pub const GameBoy = struct {
     // --- Sauvegardes d'état ----------------------------------------------
     // Fichier : "ZGBS", version (u16), CRC-32 de la ROM (u32), modèle
     // (u8), puis le CPU, le bus, et enfin ce qu'a ajouté la GBC : la pause
-    // du changement de vitesse (u16) et `Bus.serializeCgb` (voir les
-    // `serialize` de chaque composant et state.zig).
+    // du changement de vitesse (u16) et `Bus.serializeCgb`, puis l'horloge
+    // de la cartouche s'il y en a une (voir les `serialize` de chaque
+    // composant et state.zig).
     //
-    // La version 3, sans modèle ni partie GBC, se charge encore, mais
-    // seulement en mode DMG : en GBC, il manquerait la vitesse et le HDMA.
+    // La version 4, sans l'horloge, se charge encore : l'horloge garde
+    // alors son heure actuelle. La version 3, sans modèle ni partie GBC,
+    // aussi, mais seulement en mode DMG : en GBC, il manquerait la vitesse
+    // et le HDMA.
     // Comme pour le .sav, le cœur ne touche pas au disque : le frontend
     // fournit où écrire et les octets à relire.
 
@@ -96,6 +99,7 @@ pub const GameBoy = struct {
         try self.bus.serialize(w);
         try state.write(w, &self.cpu.speed_switch_pause);
         try self.bus.serializeCgb(w);
+        try self.bus.cart.serializeRtc(w);
     }
 
     /// Recharge un état écrit par `saveState`. Tout ou rien : en cas
@@ -107,7 +111,7 @@ pub const GameBoy = struct {
         const head = r.take(state.magic.len) catch return error.NotAState;
         if (!std.mem.eql(u8, head, state.magic)) return error.NotAState;
         const version = try r.takeInt(u16, .little);
-        if (version != state.version and version != 3) return error.UnsupportedVersion;
+        if (version < 3 or version > state.version) return error.UnsupportedVersion;
         if (try r.takeInt(u32, .little) != self.bus.cart.romCrc()) return error.WrongRom;
         if (version == 3) {
             if (self.bus.model != .dmg) return error.UnsupportedVersion;
@@ -128,6 +132,9 @@ pub const GameBoy = struct {
             try state.read(&r, &next.cpu.speed_switch_pause);
             try next.bus.deserializeCgb(&r);
         }
+        // Avant la version 5, l'horloge de la cartouche n'était pas
+        // sauvée : elle garde son heure actuelle.
+        if (version >= 5) try next.bus.cart.deserializeRtc(&r);
         if (r.bufferedLen() != 0) return error.InvalidState; // octets en trop
         self.* = next.*;
     }
@@ -449,6 +456,67 @@ test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
     defer allocator.free(bad_dst);
     std.mem.writeInt(u16, bad_dst[bad_dst.len - 7 ..][0..2], 0xA000, .little); // hdma.dst
     try std.testing.expectError(error.InvalidState, color.loadState(allocator, bad_dst));
+}
+
+/// MBC3 + horloge + RAM + pile (type 0x10) de 32 Kio : `program` en
+/// 0x0100, le reste à 0 (NOP).
+fn testRtcRom(buf: *[32 * 1024]u8, program: []const u8) !Cartridge {
+    @memset(buf, 0);
+    @memcpy(buf[0x0100..][0..program.len], program);
+    buf[0x0147] = 0x10;
+    buf[0x0149] = 0x03; // 32 Kio de RAM
+    buf[0x014D] = cartridge.computeChecksum(buf);
+    return Cartridge.init(buf);
+}
+
+test "horloge de la cartouche : une seconde de temps émulé, aussi en double vitesse" {
+    var buf: [32 * 1024]u8 = undefined;
+    const cart = try testRtcRom(&buf, &.{});
+    for ([_]bool{ false, true }) |double_speed| {
+        var gameboy = GameBoy.initModel(cart, .cgb);
+        gameboy.bus.double_speed = double_speed;
+        // Une seconde = 4 Mio dots = 1 Mio M-cycles (2 Mio en double vitesse).
+        const m_cycles: u32 = if (double_speed) 2 * 1024 * 1024 else 1024 * 1024;
+        for (0..m_cycles / 128 - 1) |_| gameboy.bus.tick(128);
+        gameboy.bus.tick(127);
+        try std.testing.expectEqual(0, gameboy.bus.cart.mbc3.rtc.live.seconds);
+        gameboy.bus.tick(1);
+        try std.testing.expectEqual(1, gameboy.bus.cart.mbc3.rtc.live.seconds);
+    }
+}
+
+test "save state : l'horloge de la cartouche est sauvée, la version 4 la garde" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    const cart = try testRtcRom(&buf, &.{ 0x3C, 0x18, 0xFD }); // INC A en boucle
+    var gameboy = GameBoy.init(cart);
+    const clock = &gameboy.bus.cart.mbc3.rtc;
+    clock.live = .{ .seconds = 7, .minutes = 8, .hours = 9, .days = 300 };
+    clock.subsecond = 1234;
+    for (0..100) |_| _ = try gameboy.step();
+    const live = clock.live;
+    const subsecond = clock.subsecond;
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+
+    clock.* = .{};
+    try gameboy.loadState(allocator, saved);
+    try std.testing.expectEqual(live, clock.live);
+    try std.testing.expectEqual(subsecond, clock.subsecond);
+
+    // Le même état en version 4 : sans l'horloge à la fin. Elle garde
+    // l'heure qu'elle a au moment du chargement.
+    // Deux fois les registres (secondes, minutes, heures, jours sur 2
+    // octets, halt, retenue), latch_last, subsecond.
+    const rtc_size = 2 * 7 + 1 + 4;
+    const v4 = try allocator.dupe(u8, saved[0 .. saved.len - rtc_size]);
+    defer allocator.free(v4);
+    std.mem.writeInt(u16, v4[4..6], 4, .little);
+    clock.live = .{ .hours = 20 };
+    try gameboy.loadState(allocator, v4);
+    try std.testing.expectEqual(cartridge.rtc.Registers{ .hours = 20 }, clock.live);
+    // La version 5 tronquée de la même façon est refusée.
+    try std.testing.expectError(error.EndOfStream, gameboy.loadState(allocator, saved[0 .. saved.len - rtc_size]));
 }
 
 test {

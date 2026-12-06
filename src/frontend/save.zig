@@ -1,8 +1,10 @@
 //! Fichier de sauvegarde (.sav) d'une cartouche à pile. Sans dépendance à
 //! SDL : testé par `zig build test`.
 //!
-//! Le cœur ne touche pas au disque : il expose la RAM (`ram`, `loadRam`)
-//! et un indicateur `ram_dirty`. Ce module fait le reste :
+//! Le cœur ne touche pas au disque : il fournit le contenu du fichier
+//! (`saveFile`, la RAM suivie de l'horloge pour une cartouche qui en a
+//! une), le relit (`loadSave`) et tient un indicateur `ram_dirty`. Ce
+//! module fait le reste :
 //! - au démarrage, `load` recharge <rom>.sav s'il existe ;
 //! - `AutoSave` décide quand réécrire le fichier : environ 2 s après la
 //!   dernière écriture du jeu dans la RAM, et à la fermeture ;
@@ -37,21 +39,27 @@ fn withExtension(allocator: std.mem.Allocator, rom_path: []const u8, ext: []cons
 
 pub const LoadError = error{SaveSizeMismatch} || std.Io.Dir.ReadFileAllocError;
 
-/// Recharge la RAM de la cartouche depuis `path`. Renvoie `false` si le
-/// fichier n'existe pas (première partie), `true` s'il a été chargé.
-/// Un fichier dont la taille n'est pas celle de la RAM est refusé
-/// (`error.SaveSizeMismatch`) : la RAM reste intacte.
-pub fn load(io: std.Io, dir: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator, cart: *gb.Cartridge) LoadError!bool {
-    // Une taille de plus que la RAM suffit pour détecter un fichier trop
-    // long sans tout lire.
-    const bytes = dir.readFileAlloc(io, path, allocator, .limited(cart.ram().len + 1)) catch |err| switch (err) {
+/// Recharge la cartouche depuis `path`, à l'heure Unix `now` (l'horloge
+/// d'une cartouche qui en a une rattrape le temps écoulé depuis
+/// l'écriture du fichier). Renvoie `false` si le fichier n'existe pas
+/// (première partie), `true` s'il a été chargé. Un fichier d'une taille
+/// inattendue est refusé (`error.SaveSizeMismatch`) : rien ne change.
+pub fn load(io: std.Io, dir: std.Io.Dir, path: []const u8, allocator: std.mem.Allocator, cart: *gb.Cartridge, now: i64) LoadError!bool {
+    // Une taille de plus que le plus grand fichier possible suffit pour
+    // détecter un fichier trop long sans tout lire.
+    const bytes = dir.readFileAlloc(io, path, allocator, .limited(cart.saveSize() + 1)) catch |err| switch (err) {
         error.FileNotFound => return false,
         error.StreamTooLong => return error.SaveSizeMismatch,
         else => return err,
     };
     defer allocator.free(bytes);
-    try cart.loadRam(bytes);
+    try cart.loadSave(bytes, now);
     return true;
+}
+
+/// L'heure Unix actuelle, en secondes, pour l'horloge des cartouches.
+pub fn unixNow(io: std.Io) i64 {
+    return std.Io.Clock.real.now(io).toSeconds();
 }
 
 /// Écrit `bytes` dans `path` de façon atomique : écriture complète dans
@@ -186,7 +194,7 @@ test "write puis load : aller-retour, sans fichier .tmp restant" {
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "jeu.sav.tmp", .{}));
 
     var other = try gb.Cartridge.init(&rom);
-    try testing.expect(try load(io, tmp.dir, "jeu.sav", a, &other));
+    try testing.expect(try load(io, tmp.dir, "jeu.sav", a, &other, 0));
     try testing.expectEqualSlices(u8, cart.ram(), other.ram());
     try testing.expectEqual(0xA5, other.ram()[0]);
 }
@@ -202,15 +210,39 @@ test "load : fichier absent ou de mauvaise taille" {
     gameWrite(&cart, 0x77);
     cart.clearRamDirty();
 
-    try testing.expect(!try load(io, tmp.dir, "absent.sav", a, &cart));
+    try testing.expect(!try load(io, tmp.dir, "absent.sav", a, &cart, 0));
 
-    // Trop long (RTC de 48 octets ajouté par d'autres émulateurs), trop
-    // court : refusés, RAM intacte.
+    // Trop long (horloge de 48 octets, mais la cartouche n'en a pas),
+    // trop court : refusés, RAM intacte.
     const long: [0x2000 + 48]u8 = @splat(0xFF);
     try tmp.dir.writeFile(io, .{ .sub_path = "long.sav", .data = &long });
-    try testing.expectError(error.SaveSizeMismatch, load(io, tmp.dir, "long.sav", a, &cart));
+    try testing.expectError(error.SaveSizeMismatch, load(io, tmp.dir, "long.sav", a, &cart, 0));
     try tmp.dir.writeFile(io, .{ .sub_path = "court.sav", .data = long[0..100] });
-    try testing.expectError(error.SaveSizeMismatch, load(io, tmp.dir, "court.sav", a, &cart));
+    try testing.expectError(error.SaveSizeMismatch, load(io, tmp.dir, "court.sav", a, &cart, 0));
     try testing.expectEqual(0x77, cart.ram()[0]);
     try testing.expect(!cart.ramDirty());
+}
+
+test "write puis load : cartouche à horloge, le temps écoulé est rattrapé" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var rom = testRom(0x10, 0x02); // MBC3 + horloge + RAM + pile, 8 Kio
+    var cart = try gb.Cartridge.init(&rom);
+    gameWrite(&cart, 0x42);
+    cart.write(0x4000, 0x09);
+    cart.write(0xA000, 10); // 10 minutes
+    var buf: [0x2000 + 48]u8 = undefined;
+    try write(io, tmp.dir, "jeu.sav", cart.saveFile(1000, &buf));
+
+    var other = try gb.Cartridge.init(&rom);
+    try testing.expect(try load(io, tmp.dir, "jeu.sav", a, &other, 1000 + 5 * 60));
+    try testing.expectEqual(0x42, other.ram()[0]);
+    other.write(0x0000, 0x0A);
+    other.write(0x6000, 0x00);
+    other.write(0x6000, 0x01);
+    other.write(0x4000, 0x09);
+    try testing.expectEqual(15, other.read(0xA000));
 }

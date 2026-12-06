@@ -11,6 +11,8 @@
 
 const std = @import("std");
 const state = @import("state.zig");
+pub const rtc = @import("rtc.zig");
+const Rtc = rtc.Rtc;
 
 pub const Error = error{
     /// Le fichier est trop court pour contenir un en-tête.
@@ -213,13 +215,13 @@ fn readRomBank(rom: []const u8, bank: usize, offset: u16) u8 {
 }
 
 /// MBC3 : jusqu'à 2 Mio de ROM (128 banques), 32 Kio de RAM (4 banques)
-/// et une horloge temps réel (RTC), ici simulée sans vraie horloge.
+/// et, pour les types 0x0F et 0x10, une horloge temps réel (voir rtc.zig).
 ///
 /// Écritures dans la zone ROM = registres du contrôleur :
 ///   0x0000..0x1FFF  RAM et horloge activées si l'octet de poids faible vaut 0xA
 ///   0x2000..0x3FFF  banque ROM sur 7 bits (0 → 1, la banque 0x20 est accessible)
 ///   0x4000..0x5FFF  0x00..0x03 : banque RAM ; 0x08..0x0C : registre d'horloge
-///   0x6000..0x7FFF  fige l'heure de l'horloge : ignoré
+///   0x6000..0x7FFF  0x00 puis 0x01 fige l'heure lue par le jeu (latch)
 pub const Mbc3 = struct {
     pub const max_ram_size = 4 * ram_bank_size;
 
@@ -233,9 +235,13 @@ pub const Mbc3 = struct {
     rom_bank: u7 = 1,
     /// Dernière valeur écrite en 0x4000..0x5FFF : banque RAM ou registre RTC.
     ram_select: u8 = 0,
+    /// La cartouche a une horloge (types 0x0F et 0x10). Sans elle, ses
+    /// registres se lisent 0xFF et les écritures sont perdues.
+    has_rtc: bool,
+    rtc: Rtc = .{},
 
-    pub fn init(rom: []const u8, ram_size: usize) Mbc3 {
-        return .{ .rom = rom, .ram_size = @min(ram_size, max_ram_size) };
+    pub fn init(rom: []const u8, ram_size: usize, has_rtc: bool) Mbc3 {
+        return .{ .rom = rom, .ram_size = @min(ram_size, max_ram_size), .has_rtc = has_rtc };
     }
 
     pub fn read(self: *const Mbc3, addr: u16) u8 {
@@ -244,9 +250,7 @@ pub const Mbc3 = struct {
             0x4000...0x7FFF => readRomBank(self.rom, self.rom_bank, addr - 0x4000),
             0xA000...0xBFFF => if (!self.ram_enabled) 0xFF else switch (self.ram_select) {
                 0x00...0x03 => if (self.ramIndex(addr)) |i| self.ram[i] else 0xFF,
-                // Registres de l'horloge (secondes, minutes, heures, jour) :
-                // pas d'horloge réelle, ils restent à 0.
-                0x08...0x0C => 0x00,
+                0x08...0x0C => if (self.has_rtc) self.rtc.read(self.ram_select) else 0xFF,
                 else => 0xFF,
             },
             else => 0xFF,
@@ -261,14 +265,18 @@ pub const Mbc3 = struct {
                 self.rom_bank = if (bank == 0) 1 else bank;
             },
             0x4000...0x5FFF => self.ram_select = value,
-            // Verrouillage de l'heure (latch) : pas d'horloge, rien à figer.
-            0x6000...0x7FFF => {},
-            0xA000...0xBFFF => if (self.ram_enabled and self.ram_select <= 0x03) {
-                if (self.ramIndex(addr)) |i| {
+            0x6000...0x7FFF => if (self.has_rtc) self.rtc.writeLatch(value),
+            0xA000...0xBFFF => if (self.ram_enabled) switch (self.ram_select) {
+                0x00...0x03 => if (self.ramIndex(addr)) |i| {
                     self.ram[i] = value;
                     self.ram_dirty = true;
-                }
-                // Une écriture dans un registre d'horloge est ignorée.
+                },
+                // Le jeu règle l'horloge : elle part aussi dans le .sav.
+                0x08...0x0C => if (self.has_rtc) {
+                    self.rtc.write(self.ram_select, value);
+                    self.ram_dirty = true;
+                },
+                else => {},
             },
             else => {},
         }
@@ -358,8 +366,10 @@ pub const Cartridge = union(enum) {
             0x01 => .{ .mbc1 = .init(rom, 0) },
             0x02, 0x03 => .{ .mbc1 = .init(rom, h.ram_size) },
             // 0x0F (horloge) et 0x11 n'ont pas de RAM.
-            0x0F, 0x11 => .{ .mbc3 = .init(rom, 0) },
-            0x10, 0x12, 0x13 => .{ .mbc3 = .init(rom, h.ram_size) },
+            0x0F => .{ .mbc3 = .init(rom, 0, true) },
+            0x10 => .{ .mbc3 = .init(rom, h.ram_size, true) },
+            0x11 => .{ .mbc3 = .init(rom, 0, false) },
+            0x12, 0x13 => .{ .mbc3 = .init(rom, h.ram_size, false) },
             0x19 => .{ .mbc5 = .init(rom, 0, false) },
             0x1A, 0x1B => .{ .mbc5 = .init(rom, h.ram_size, false) },
             0x1C => .{ .mbc5 = .init(rom, 0, true) },
@@ -391,9 +401,25 @@ pub const Cartridge = union(enum) {
         }
     }
 
+    /// Fait avancer l'horloge de la cartouche, s'il y en a une, de `dots`
+    /// dots de temps émulé. Appelée par le bus.
+    pub fn tick(self: *Cartridge, dots: u32) void {
+        if (self.rtcPtr()) |r| r.tick(dots);
+    }
+
+    /// L'horloge de la cartouche, ou null si elle n'en a pas.
+    fn rtcPtr(self: *Cartridge) ?*Rtc {
+        return switch (self.*) {
+            .mbc3 => |*c| if (c.has_rtc) &c.rtc else null,
+            else => null,
+        };
+    }
+
     // --- Sauvegarde -------------------------------------------------------
-    // Le cœur ne touche pas au disque : le frontend lit `ram()` pour écrire
-    // le fichier .sav, et le relit avec `loadRam` au démarrage.
+    // Le cœur ne touche pas au disque : le frontend demande le contenu du
+    // fichier .sav à `saveFile`, et le rend au démarrage à `loadSave`. Le
+    // cœur n'a pas non plus d'horloge système : le frontend lui passe
+    // l'heure Unix actuelle (`now`, en secondes).
 
     /// Vrai si la RAM est sur pile, donc à sauvegarder entre deux sessions.
     /// 0x0F (MBC3+TIMER+BATTERY) n'a pas de RAM : `ram()` y est vide, la
@@ -427,6 +453,44 @@ pub const Cartridge = union(enum) {
         }
     }
 
+    /// Vrai si la cartouche a une horloge, enregistrée à la fin du .sav.
+    pub fn hasRtc(self: *const Cartridge) bool {
+        return self.* == .mbc3 and self.mbc3.has_rtc;
+    }
+
+    /// Taille du .sav : la RAM, plus `rtc.Rtc.footer_size` octets pour
+    /// l'horloge.
+    pub fn saveSize(self: *const Cartridge) usize {
+        return self.ram().len + @as(usize, if (self.hasRtc()) Rtc.footer_size else 0);
+    }
+
+    /// Le contenu du .sav (la RAM, puis l'horloge à l'heure Unix `now`),
+    /// écrit au début de `out`, qui doit faire au moins `saveSize()` octets.
+    pub fn saveFile(self: *const Cartridge, now: i64, out: []u8) []const u8 {
+        const ram_bytes = self.ram();
+        @memcpy(out[0..ram_bytes.len], ram_bytes);
+        if (self.* == .mbc3 and self.mbc3.has_rtc) {
+            out[ram_bytes.len..][0..Rtc.footer_size].* = self.mbc3.rtc.footer(now);
+        }
+        return out[0..self.saveSize()];
+    }
+
+    /// Recharge un .sav : la RAM seule (`loadRam`), ou, pour une cartouche
+    /// à horloge, la RAM suivie de 44 ou 48 octets d'horloge, qui rattrape
+    /// alors le temps écoulé jusqu'à `now`. Un .sav sans horloge (écrit
+    /// avant qu'elle existe) garde l'horloge à 0. Toute autre taille donne
+    /// `SaveSizeMismatch`, et rien ne change.
+    pub fn loadSave(self: *Cartridge, bytes: []const u8, now: i64) error{SaveSizeMismatch}!void {
+        const ram_len = self.ram().len;
+        if (bytes.len == ram_len) return self.loadRam(bytes);
+        const clock = self.rtcPtr() orelse return error.SaveSizeMismatch;
+        if (bytes.len < ram_len) return error.SaveSizeMismatch;
+        var loaded = clock.*;
+        loaded.loadFooter(bytes[ram_len..], now) catch return error.SaveSizeMismatch;
+        try self.loadRam(bytes[0..ram_len]);
+        clock.* = loaded;
+    }
+
     /// Vrai si la RAM a été écrite depuis le dernier `clearRamDirty`.
     pub fn ramDirty(self: *const Cartridge) bool {
         return switch (self.*) {
@@ -452,7 +516,10 @@ pub const Cartridge = union(enum) {
     /// l'en-tête), la RAM (écrite à part, sur sa taille utile seulement)
     /// et `ram_dirty`, qui concerne le .sav et pas la machine : charger
     /// un état ne réécrit pas le .sav tant que le jeu n'a pas sauvegardé.
-    const unsaved: []const []const u8 = &.{ "rom", "ram_size", "ram", "ram_dirty", "rumble" };
+    /// `has_rtc` vient aussi de l'en-tête ; `rtc` est écrite à part, en
+    /// fin de fichier (`serializeRtc`), pour que les états en version 4
+    /// restent lisibles.
+    const unsaved: []const []const u8 = &.{ "rom", "ram_size", "ram", "ram_dirty", "rumble", "has_rtc", "rtc" };
 
     /// Le type de contrôleur, ses registres, puis la RAM externe.
     pub fn serialize(self: *const Cartridge, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -478,6 +545,17 @@ pub const Cartridge = union(enum) {
                 try r.readSliceAll(c.ram[0..c.ram_size]);
             },
         }
+    }
+
+    /// L'horloge, s'il y en a une (rien sinon).
+    pub fn serializeRtc(self: *const Cartridge, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.hasRtc()) try state.write(w, &self.mbc3.rtc);
+    }
+
+    pub fn deserializeRtc(self: *Cartridge, r: *std.Io.Reader) state.ReadError!void {
+        const clock = self.rtcPtr() orelse return;
+        try state.read(r, clock);
+        if (clock.subsecond >= rtc.dots_per_second) return error.InvalidState;
     }
 
     /// CRC-32 de toute la ROM : un état ne se charge que sur la ROM qui
@@ -858,26 +936,33 @@ test "MBC3 : RAM désactivée par défaut, 4 banques" {
     try std.testing.expectEqual(@as(u8, 0x13), cart.read(0xA000));
 }
 
-test "MBC3 : registres d'horloge lus à 0, écritures ignorées" {
+test "MBC3 : registres d'horloge, lus après un latch" {
     const allocator = std.testing.allocator;
     const rom = try fakeBankedRom(allocator, 4, 0x10, 0x03);
     defer allocator.free(rom);
     var cart = try Cartridge.init(rom);
+    try std.testing.expect(cart.hasRtc());
     cart.write(0x0000, 0x0A);
     cart.write(0x4000, 0);
     cart.write(0xA000, 0x55);
 
-    for ([_]u8{ 0x08, 0x09, 0x0A, 0x0B, 0x0C }) |reg| {
-        cart.write(0x4000, reg);
-        cart.write(0xA000, 0x99); // ignorée
+    const values = [_]u8{ 0x3B, 0x3A, 0x17, 0xFE, 0xC1 };
+    for (values, 0x08..) |value, reg| {
+        cart.write(0x4000, @intCast(reg));
+        cart.write(0xA000, value);
+        // Pas encore de latch : la copie lue est à 0.
         try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xA000));
-        try std.testing.expectEqual(@as(u8, 0x00), cart.read(0xBFFF));
     }
-
-    // Le latch (0x6000..0x7FFF) est ignoré : rien d'autre ne bouge.
     cart.write(0x2000, 3);
     cart.write(0x6000, 0x00);
-    cart.write(0x6000, 0x01);
+    cart.write(0x7FFF, 0x01);
+    for (values, 0x08..) |value, reg| {
+        cart.write(0x4000, @intCast(reg));
+        // Toute la zone 0xA000..0xBFFF montre le registre.
+        try std.testing.expectEqual(value, cart.read(0xA000));
+        try std.testing.expectEqual(value, cart.read(0xBFFF));
+    }
+    // Le latch ne touche pas à la banque ROM.
     try std.testing.expectEqual(@as(u8, 3), cart.read(0x4000));
 
     // Retour à la banque RAM 0 : intacte malgré les écritures RTC.
@@ -1106,7 +1191,7 @@ test "sauvegarde : ram_dirty suit les écritures dans la RAM" {
     }
 }
 
-test "sauvegarde : ram_dirty ignore l'horloge et l'absence de RAM" {
+test "sauvegarde : ram_dirty suit le réglage de l'horloge, pas l'absence de RAM" {
     const allocator = std.testing.allocator;
     const rom = try fakeBankedRom(allocator, 4, 0x10, 0x03);
     defer allocator.free(rom);
@@ -1114,7 +1199,17 @@ test "sauvegarde : ram_dirty ignore l'horloge et l'absence de RAM" {
     cart.write(0x0000, 0x0A);
     cart.write(0x4000, 0x08);
     cart.write(0xA000, 0x12);
-    try std.testing.expect(!cart.ramDirty());
+    try std.testing.expect(cart.ramDirty()); // l'horloge va dans le .sav
+
+    // Sans horloge (0x13), l'écriture est perdue.
+    const rom_no_rtc = try fakeBankedRom(allocator, 4, 0x13, 0x03);
+    defer allocator.free(rom_no_rtc);
+    var cart_no_rtc = try Cartridge.init(rom_no_rtc);
+    cart_no_rtc.write(0x0000, 0x0A);
+    cart_no_rtc.write(0x4000, 0x08);
+    cart_no_rtc.write(0xA000, 0x12);
+    try std.testing.expect(!cart_no_rtc.ramDirty());
+    try std.testing.expectEqual(0xFF, cart_no_rtc.read(0xA000));
 
     const rom_no_ram = try fakeBankedRom(allocator, 4, 0x0F, 0x00);
     defer allocator.free(rom_no_ram);
@@ -1122,6 +1217,52 @@ test "sauvegarde : ram_dirty ignore l'horloge et l'absence de RAM" {
     cart_no_ram.write(0x0000, 0x0A);
     cart_no_ram.write(0xA000, 0x12);
     try std.testing.expect(!cart_no_ram.ramDirty());
+}
+
+test "sauvegarde : .sav avec horloge, aller-retour et anciens formats" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x10, 0x02); // 8 Kio
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    try std.testing.expectEqual(8 * 1024 + 48, cart.saveSize());
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA000, 0x5A);
+    cart.write(0x4000, 0x0A);
+    cart.write(0xA000, 5); // 5 h
+
+    const now: i64 = 1_800_000_000;
+    var out: [8 * 1024 + 48]u8 = undefined;
+    const file = cart.saveFile(now, &out);
+    try std.testing.expectEqual(out.len, file.len);
+    try std.testing.expectEqual(0x5A, file[0]);
+
+    // Rechargé 2 h plus tard : la RAM, et l'horloge a avancé.
+    var other = try Cartridge.init(rom);
+    try other.loadSave(file, now + 2 * 3600);
+    try std.testing.expectEqualSlices(u8, cart.ram(), other.ram());
+    try std.testing.expectEqual(7, other.mbc3.rtc.live.hours);
+
+    // Un .sav sans horloge (d'avant l'étape 10) : la RAM, horloge à 0.
+    var plain = try Cartridge.init(rom);
+    try plain.loadSave(file[0 .. 8 * 1024], now);
+    try std.testing.expectEqual(0x5A, plain.ram()[0]);
+    try std.testing.expectEqual(0, plain.mbc3.rtc.live.hours);
+
+    // Variante de 44 octets acceptée, autres tailles refusées sans rien changer.
+    try plain.loadSave(file[0 .. file.len - 4], now);
+    try std.testing.expectEqual(5, plain.mbc3.rtc.live.hours);
+    plain.mbc3.rtc.live.hours = 1;
+    try std.testing.expectError(error.SaveSizeMismatch, plain.loadSave(file[0 .. file.len - 1], now));
+    try std.testing.expectError(error.SaveSizeMismatch, plain.loadSave(file[0..100], now));
+    try std.testing.expectEqual(1, plain.mbc3.rtc.live.hours);
+
+    // Sans horloge (MBC1), 48 octets de plus sont refusés.
+    const rom_mbc1 = try fakeBankedRom(allocator, 4, 0x03, 0x02);
+    defer allocator.free(rom_mbc1);
+    var mbc1 = try Cartridge.init(rom_mbc1);
+    try std.testing.expect(!mbc1.hasRtc());
+    try std.testing.expectEqual(8 * 1024, mbc1.saveSize());
+    try std.testing.expectError(error.SaveSizeMismatch, mbc1.loadSave(file, now));
 }
 
 test "sauvegarde : loadRam recharge la RAM" {
