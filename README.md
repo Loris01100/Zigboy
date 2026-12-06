@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/Loris01100/Zigboy/actions/workflows/ci.yml/badge.svg)](https://github.com/Loris01100/Zigboy/actions/workflows/ci.yml)
 
-Émulateur Game Boy (DMG) écrit en Zig.
+Émulateur Game Boy et Game Boy Color écrit en Zig.
 
-**Objectif :** pouvoir jouer à Pokémon Rouge, sauvegarder en jeu, fermer l'émulateur, puis reprendre la partie. On y arrive par étapes : cartouche et bus mémoire, CPU SM83, interruptions et timers, PPU, joypad (Tetris), puis MBC et sauvegardes. Le plan détaillé est dans [FEUILLE_DE_ROUTE.md](FEUILLE_DE_ROUTE.md).
+Il fait tourner les jeux Game Boy (Tetris, Pokémon Rouge) et Game Boy Color (Pokémon Cristal), avec le son, les sauvegardes en jeu (.sav, horloge des cartouches MBC3 comprise) et les sauvegardes d'état (F5 / F9). Le cœur (src/gb) est séparé du frontend SDL3 (src/frontend).
 
 ## Version de Zig
 
