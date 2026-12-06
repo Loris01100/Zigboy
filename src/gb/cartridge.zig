@@ -2,6 +2,8 @@
 //!
 //! L'en-tête occupe 0x0100..0x014F. On ne garde que les champs utiles :
 //!   0x0134..0x0143  titre (ASCII, complété par des 0)
+//!   0x0143          drapeau Game Boy Color (0x80, 0xC0), qui prend alors
+//!                   la place du dernier caractère du titre
 //!   0x0147          type de cartouche (contrôleur mémoire)
 //!   0x0148          taille de la ROM (32 Kio << n)
 //!   0x0149          taille de la RAM externe
@@ -22,6 +24,7 @@ pub const Error = error{
 
 const title_start = 0x0134;
 const title_end = 0x0144; // exclu
+const cgb_flag_addr = 0x0143;
 const type_addr = 0x0147;
 const rom_size_addr = 0x0148;
 const ram_size_addr = 0x0149;
@@ -31,6 +34,9 @@ const header_end = 0x0150;
 pub const Header = struct {
     /// Titre sans les 0 de remplissage. Pointe dans la ROM.
     title: []const u8,
+    /// Octet 0x0143 : bit 7 à 1 pour un jeu qui connaît la Game Boy Color
+    /// (voir `Model.detect`). Dans un vieux jeu, c'est une lettre du titre.
+    cgb_flag: u8,
     cartridge_type: u8,
     rom_size: usize,
     ram_size: usize,
@@ -39,8 +45,12 @@ pub const Header = struct {
     pub fn parse(rom: []const u8) Error!Header {
         if (rom.len < header_end) return error.RomTooSmall;
 
+        const cgb_flag = rom[cgb_flag_addr];
+        // Avec le drapeau GBC, le titre s'arrête avant lui.
+        const end: usize = if (cgb_flag & 0x80 != 0) cgb_flag_addr else title_end;
         const header: Header = .{
-            .title = std.mem.sliceTo(rom[title_start..title_end], 0),
+            .title = std.mem.sliceTo(rom[title_start..end], 0),
+            .cgb_flag = cgb_flag,
             .cartridge_type = rom[type_addr],
             .rom_size = @as(usize, 32 * 1024) << @intCast(@min(rom[rom_size_addr], 8)),
             .ram_size = ramSize(rom[ram_size_addr]),
@@ -509,6 +519,28 @@ test "en-tête : champs lus correctement" {
     try std.testing.expectEqualStrings("ROM ONLY", h.typeName());
     try std.testing.expectEqual(@as(usize, 32 * 1024), h.rom_size);
     try std.testing.expectEqual(@as(usize, 0), h.ram_size);
+    try std.testing.expectEqual(@as(u8, 0x00), h.cgb_flag);
+}
+
+test "en-tête : un titre de 16 lettres garde la dernière, sauf drapeau GBC" {
+    var buf: [32 * 1024]u8 = undefined;
+    // Vieux jeu : 0x0143 est la 16e lettre du titre.
+    var h = try Header.parse(fakeRom(&buf, "ABCDEFGHIJKLMNOP", 0x00));
+    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNOP", h.title);
+
+    // Jeu GBC : 0x0143 est le drapeau, le titre s'arrête avant.
+    _ = fakeRom(&buf, "POKEMON YELLOW", 0x00);
+    buf[cgb_flag_addr] = 0x80;
+    buf[checksum_addr] = computeChecksum(&buf);
+    h = try Header.parse(&buf);
+    try std.testing.expectEqualStrings("POKEMON YELLOW", h.title);
+    try std.testing.expectEqual(@as(u8, 0x80), h.cgb_flag);
+
+    _ = fakeRom(&buf, "ABCDEFGHIJKLMNO", 0x00);
+    buf[cgb_flag_addr] = 0xC0;
+    buf[checksum_addr] = computeChecksum(&buf);
+    h = try Header.parse(&buf);
+    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNO", h.title);
 }
 
 test "checksum : valeur calculée = valeur en 0x014D" {

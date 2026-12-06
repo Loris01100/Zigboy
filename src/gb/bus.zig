@@ -22,6 +22,7 @@ const Button = joypad_mod.Button;
 const ppu_mod = @import("ppu.zig");
 const Ppu = ppu_mod.Ppu;
 const Apu = @import("apu.zig").Apu;
+const Model = @import("model.zig").Model;
 
 /// Les 5 sources d'interruption, numérotées par leur bit dans IE et IF.
 /// Le numéro donne aussi la priorité (0 = la plus prioritaire)
@@ -40,6 +41,9 @@ pub const Interrupt = enum(u3) {
 
 pub const Bus = struct {
     cart: Cartridge,
+    /// Fixé par `GameBoy.initModel`, constant ensuite. Pas dans les
+    /// sauvegardes d'état : il découle de la cartouche et des options.
+    model: Model = .dmg,
     wram: [0x2000]u8 = @splat(0),
     hram: [0x7F]u8 = @splat(0),
     ie: u8 = 0,

@@ -21,7 +21,17 @@ const Action = keymap.Action;
 
 pub const file_name = "zigboy.ini";
 
+/// Option `modele` : le modèle de console à émuler.
+pub const ModelChoice = enum {
+    /// D'après l'octet 0x0143 du jeu : Game Boy Color pour les jeux qui
+    /// la connaissent, Game Boy pour les autres.
+    auto,
+    /// Toujours une Game Boy, même pour un jeu compatible GBC.
+    dmg,
+};
+
 pub const Config = struct {
+    model: ModelChoice = .auto,
     /// De 0 à 100 % du volume d'audio.zig (`audio.gain`).
     volume: u8 = 100,
     /// Démarrer sans le son (M le rétablit).
@@ -94,6 +104,11 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
         \\# ajoutés à la main sont alors perdus). Supprimer ce fichier remet
         \\# les valeurs par défaut.
         \\
+        \\[systeme]
+        \\# auto : Game Boy Color pour les jeux qui la connaissent, Game Boy
+        \\# pour les autres ; dmg : toujours une Game Boy. Lu au lancement.
+        \\modele = {s}
+        \\
         \\[son]
         \\# Volume, de 0 à 100.
         \\volume = {d}
@@ -115,7 +130,7 @@ pub fn write(config: *const Config, w: *std.Io.Writer) std.Io.Writer.Error!void 
         \\nom = {s}
         \\# Les couleurs de perso, de la plus claire à la plus foncée (RRGGBB).
         \\perso =
-    , .{ config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, yes_no(config.turbo_hold), @tagName(config.palette) });
+    , .{ @tagName(config.model), config.volume, yes_no(config.muted), config.scale, yes_no(config.fullscreen), config.turbo, yes_no(config.turbo_hold), @tagName(config.palette) });
     for (config.custom) |color| try w.print(" {X:0>2}{X:0>2}{X:0>2}", .{ color[0], color[1], color[2] });
     try w.writeAll(
         \\
@@ -157,7 +172,7 @@ pub const Warnings = struct {
     }
 };
 
-const Section = enum { son, affichage, palette, touches };
+const Section = enum { systeme, son, affichage, palette, touches };
 
 /// Lit `text`, le contenu de zigboy.ini.
 pub fn parse(text: []const u8, warnings: *Warnings) Config {
@@ -204,6 +219,10 @@ pub fn parse(text: []const u8, warnings: *Warnings) Config {
 fn setOption(config: *Config, section: Section, key: []const u8, value: []const u8) ?[]const u8 {
     const eql = std.mem.eql;
     switch (section) {
+        .systeme => if (eql(u8, key, "modele")) {
+            config.model = std.meta.stringToEnum(ModelChoice, value) orelse return "modele : auto ou dmg";
+        } else return "option inconnue dans [systeme]",
+
         .son => if (eql(u8, key, "volume")) {
             config.volume = parseRange(value, 0, 100) orelse return "volume : un nombre de 0 à 100";
         } else if (eql(u8, key, "muet")) {
@@ -263,6 +282,7 @@ fn parseBool(text: []const u8) ?bool {
 const testing = std.testing;
 
 fn expectConfigEqual(expected: Config, actual: Config) !void {
+    try testing.expectEqual(expected.model, actual.model);
     try testing.expectEqual(expected.volume, actual.volume);
     try testing.expectEqual(expected.muted, actual.muted);
     try testing.expectEqual(expected.scale, actual.scale);
@@ -290,6 +310,7 @@ test "write : les valeurs par défaut se relisent sans avertissement" {
 
 test "write : chaque option modifiée se relit à l'identique" {
     var original: Config = .{
+        .model = .dmg,
         .volume = 7,
         .muted = true,
         .scale = 9,
@@ -318,13 +339,15 @@ test "parse : fichier vide, valeurs par défaut" {
 test "parse : options modifiées, espaces et fins de ligne Windows" {
     var warnings: Warnings = .{};
     const config = parse(
-        "[son]\r\n  volume=35 \r\nmuet = OUI\r\n" ++
+        "[systeme]\nmodele = dmg\n" ++
+            "[son]\r\n  volume=35 \r\nmuet = OUI\r\n" ++
             "[ affichage ]\nechelle = 3\nplein_ecran = 1\nturbo = 4\nturbo_maintenir = non\n" ++
             "[palette]\nnom = perso\nperso = #000000, 111111 222222 FFFFFF\n" ++
             "[touches]\na = Space\nturbo = Left Shift\n",
         &warnings,
     );
     try testing.expectEqual(@as(usize, 0), warnings.count);
+    try testing.expectEqual(ModelChoice.dmg, config.model);
     try testing.expectEqual(@as(u8, 35), config.volume);
     try testing.expect(config.muted);
     try testing.expectEqual(@as(u8, 3), config.scale);

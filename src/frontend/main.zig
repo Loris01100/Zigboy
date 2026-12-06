@@ -60,6 +60,19 @@ comptime {
 const m_cycles_per_frame = gb.ppu.dots_per_frame / 4;
 const ns_per_s = 1_000_000_000;
 
+/// Faux tant que la Game Boy Color n'est pas complète (phase 7, étape 6) :
+/// un jeu compatible GBC lancé en mode CGB s'afficherait mal. En
+/// attendant, `modele = auto` donne une Game Boy.
+const cgb_ready = false;
+
+/// Le modèle à émuler pour ce jeu, d'après l'option `modele`.
+fn chooseModel(choice: config.ModelChoice, cgb_flag: u8) gb.Model {
+    return switch (choice) {
+        .dmg => .dmg,
+        .auto => if (cgb_ready) gb.Model.detect(cgb_flag) else .dmg,
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -92,7 +105,12 @@ pub fn main(init: std.process.Init) !void {
     };
     // Plusieurs dizaines de Kio : sur le tas plutôt que sur la pile.
     const gameboy = try arena.create(gb.GameBoy);
-    gameboy.* = gb.GameBoy.init(cart);
+    const model = chooseModel(options.model, header.cgb_flag);
+    gameboy.* = gb.GameBoy.initModel(cart, model);
+    std.debug.print("Modèle : {s}\n", .{switch (model) {
+        .dmg => "Game Boy",
+        .cgb => "Game Boy Color",
+    }});
 
     // Sans pile (ou sans RAM), rien à sauvegarder.
     var saver: ?Saver = null;

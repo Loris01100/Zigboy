@@ -25,6 +25,8 @@ pub const Apu = apu.Apu;
 pub const joypad = @import("joypad.zig");
 pub const Joypad = joypad.Joypad;
 pub const state = @import("state.zig");
+pub const model = @import("model.zig");
+pub const Model = model.Model;
 pub const ppm = @import("ppm.zig");
 pub const writePpm = ppm.writePpm;
 
@@ -37,8 +39,18 @@ pub const GameBoy = struct {
     cpu: Cpu,
     bus: Bus,
 
+    /// Une Game Boy (DMG), quel que soit le jeu.
     pub fn init(cart: Cartridge) GameBoy {
-        return .{ .cpu = Cpu.init(), .bus = Bus.init(cart) };
+        return initModel(cart, .dmg);
+    }
+
+    /// Une machine du modèle `which`, souvent `Model.detect` appliqué à
+    /// l'octet 0x0143 de la cartouche. Les registres sont ceux que laisse
+    /// la ROM de boot. Le modèle se relit ensuite dans `bus.model`.
+    pub fn initModel(cart: Cartridge, which: Model) GameBoy {
+        var b = Bus.init(cart);
+        b.model = which;
+        return .{ .cpu = Cpu.initModel(which), .bus = b };
     }
 
     /// Exécute une instruction (ou un M-cycle de HALT, ou la prise en

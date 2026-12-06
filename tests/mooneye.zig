@@ -1,4 +1,5 @@
-//! Harnais pour les ROMs de test mooneye (emulator-only/mbc1 et mbc5).
+//! Harnais pour les ROMs de test mooneye (emulator-only/mbc1 et mbc5,
+//! acceptance/boot_regs-dmgABC).
 //!
 //! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
 //! moment, B, C, D, E, H, L valent 3, 5, 8, 13, 21, 34 (Fibonacci) si le
@@ -66,6 +67,14 @@ fn runMooneye(path: []const u8) !void {
         .{ path, @tagName(outcome), cycles, cpu.pc, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l },
     );
     return error.MooneyeFailed;
+}
+
+// Registres laissés par la ROM de boot d'une DMG. La version CGB
+// (misc/boot_regs-cgb) n'est pas reprise : sa ROM n'a pas le drapeau GBC,
+// elle vérifie donc les registres d'une GBC qui lance un jeu Game Boy
+// (mode de compatibilité), cas que Zigboy n'émule pas.
+test "boot_regs-dmgABC" {
+    try runMooneye(rom_dir ++ "acceptance/boot_regs-dmgABC.gb");
 }
 
 // multicart_rom_8Mb vise une cartouche multi-jeux au câblage particulier

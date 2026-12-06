@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const state = @import("state.zig");
+const Model = @import("model.zig").Model;
 
 pub const Error = error{
     /// Opcode pas encore implémenté.
@@ -60,7 +61,14 @@ pub const Cpu = struct {
 
     /// État post-boot d'une DMG (on saute la ROM de boot).
     pub fn init() Cpu {
-        return .{
+        return initModel(.dmg);
+    }
+
+    /// État des registres quand la ROM de boot de `model` rend la main au
+    /// jeu. A = 0x11 est le signe qu'un jeu cherche pour savoir s'il tourne
+    /// sur une Game Boy Color.
+    pub fn initModel(model: Model) Cpu {
+        var cpu: Cpu = .{
             .a = 0x01,
             .f = @bitCast(@as(u8, 0xB0)),
             .b = 0x00,
@@ -77,6 +85,17 @@ pub const Cpu = struct {
             .halt_bug = false,
             .stopped = false,
         };
+        if (model == .cgb) {
+            cpu.a = 0x11;
+            cpu.f = @bitCast(@as(u8, 0x80));
+            cpu.b = 0x00;
+            cpu.c = 0x00;
+            cpu.d = 0xFF;
+            cpu.e = 0x56;
+            cpu.h = 0x00;
+            cpu.l = 0x0D;
+        }
+        return cpu;
     }
 
     // --- Sauvegarde d'état (voir state.zig) ----------------------------
@@ -770,6 +789,23 @@ fn setup(buf: *[32 * 1024]u8, program: []const u8) !struct { Cpu, Bus } {
 }
 
 const expectEqual = std.testing.expectEqual;
+
+test "initModel : registres après la ROM de boot, DMG et CGB" {
+    const dmg = Cpu.initModel(.dmg);
+    try expectEqual(Cpu.init(), dmg);
+    try expectEqual(@as(u16, 0x01B0), dmg.af());
+    try expectEqual(@as(u16, 0x0013), dmg.bc());
+    try expectEqual(@as(u16, 0x00D8), dmg.de());
+    try expectEqual(@as(u16, 0x014D), dmg.hl());
+
+    const cgb = Cpu.initModel(.cgb);
+    try expectEqual(@as(u16, 0x1180), cgb.af());
+    try expectEqual(@as(u16, 0x0000), cgb.bc());
+    try expectEqual(@as(u16, 0xFF56), cgb.de());
+    try expectEqual(@as(u16, 0x000D), cgb.hl());
+    try expectEqual(@as(u16, 0xFFFE), cgb.sp);
+    try expectEqual(@as(u16, 0x0100), cgb.pc);
+}
 
 test "NOP : 1 M-cycle, PC avance, rien d'autre ne change" {
     var buf: [32 * 1024]u8 = undefined;
