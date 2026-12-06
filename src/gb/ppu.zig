@@ -133,6 +133,58 @@ const Sprite = struct {
     }
 };
 
+/// Couleur de la GBC : 5 bits par composante, rouge dans les bits 0-4,
+/// vert dans 5-9, bleu dans 10-14.
+pub const Rgb555 = u15;
+pub const white: Rgb555 = 0x7FFF;
+
+/// Une mémoire de palettes de la GBC (fond ou sprites) et son couple de
+/// registres : xCPS choisit l'octet, xCPD le lit ou l'écrit.
+/// 8 palettes × 4 couleurs × 2 octets (little-endian) = 64 octets.
+pub const ColorPalettes = struct {
+    data: [64]u8,
+    /// Bits 0-5 de xCPS : l'octet que voit xCPD.
+    index: u6 = 0,
+    /// Bit 7 de xCPS : `index` avance après chaque écriture dans xCPD.
+    auto_increment: bool = false,
+
+    /// Toutes les couleurs à `value`.
+    pub fn filled(value: Rgb555) ColorPalettes {
+        var self: ColorPalettes = .{ .data = undefined };
+        for (0..32) |i| std.mem.writeInt(u16, self.data[i * 2 ..][0..2], value, .little);
+        return self;
+    }
+
+    /// xCPS : le bit 6 n'existe pas et se lit à 1.
+    pub fn readSpec(self: *const ColorPalettes) u8 {
+        return @as(u8, @intFromBool(self.auto_increment)) << 7 | 0x40 | self.index;
+    }
+
+    pub fn writeSpec(self: *ColorPalettes, value: u8) void {
+        self.index = @truncate(value);
+        self.auto_increment = value & 0x80 != 0;
+    }
+
+    /// xCPD. `locked` : le PPU dessine (mode 3) et occupe la mémoire des
+    /// palettes ; le CPU lit 0xFF.
+    pub fn readData(self: *const ColorPalettes, locked: bool) u8 {
+        return if (locked) 0xFF else self.data[self.index];
+    }
+
+    /// En mode 3, l'écriture est perdue mais l'index avance quand même.
+    pub fn writeData(self: *ColorPalettes, value: u8, locked: bool) void {
+        if (!locked) self.data[self.index] = value;
+        if (self.auto_increment) self.index +%= 1;
+    }
+
+    /// La couleur `color` (0 à 3) de la palette `palette` (0 à 7). Le
+    /// bit 15 de chaque paire d'octets est ignoré.
+    pub fn color(self: *const ColorPalettes, palette: u3, n: u2) Rgb555 {
+        const i = (@as(usize, palette) * 4 + n) * 2;
+        return @truncate(std.mem.readInt(u16, self.data[i..][0..2], .little));
+    }
+};
+
 pub const Ppu = struct {
     /// VRAM (0x8000..0x9FFF) : banque 0 dans `vram[0..vram_size]`,
     /// banque 1 (GBC seulement) juste après. Le rendu lit la banque 0
@@ -147,6 +199,9 @@ pub const Ppu = struct {
     /// L'image : une teinte par pixel (0 = blanc à 3 = noir), palette
     /// déjà appliquée.
     framebuffer: [screen_height][screen_width]u2 = @splat(@splat(0)),
+    /// L'image en mode GBC, couleurs déjà appliquées. Rempli seulement en
+    /// mode CGB ; en mode DMG, seul `framebuffer` sert.
+    color_framebuffer: [screen_height][screen_width]Rgb555 = @splat(@splat(white)),
 
     /// Position dans la ligne courante, de 0 à 455.
     dot: u16 = 0,
@@ -196,6 +251,13 @@ pub const Ppu = struct {
     /// N'avance que sur les lignes où la fenêtre a été dessinée.
     window_line: u8 = 0,
 
+    /// BCPS/BCPD (0xFF68, 0xFF69) : palettes du fond et de la fenêtre.
+    /// Le boot ROM de la GBC les met en blanc ; sans lui, on fait pareil.
+    bg_palettes: ColorPalettes = .filled(white),
+    /// OCPS/OCPD (0xFF6A, 0xFF6B) : palettes des sprites. Le boot ROM ne
+    /// les initialise pas : on les laisse à 0 (noir).
+    obj_palettes: ColorPalettes = .{ .data = @splat(0) },
+
     /// Tout, framebuffer compris : après un chargement, l'écran montre
     /// l'image de la sauvegarde sans attendre la frame suivante.
     pub fn serialize(self: *const Ppu, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -219,6 +281,33 @@ pub const Ppu = struct {
 
     pub fn writeVbk(self: *Ppu, value: u8) void {
         self.vram_bank = @truncate(value);
+    }
+
+    /// Le PPU lit les palettes pendant le mode 3 : le CPU n'y a pas accès.
+    fn palettesLocked(self: *const Ppu) bool {
+        return self.enabled() and self.mode == .drawing;
+    }
+
+    /// Registres de palettes couleur, 0xFF68..0xFF6B (GBC seulement :
+    /// c'est au bus de ne pas appeler ces fonctions en mode DMG).
+    pub fn readColorPalette(self: *const Ppu, addr: u16) u8 {
+        return switch (addr) {
+            0xFF68 => self.bg_palettes.readSpec(),
+            0xFF69 => self.bg_palettes.readData(self.palettesLocked()),
+            0xFF6A => self.obj_palettes.readSpec(),
+            0xFF6B => self.obj_palettes.readData(self.palettesLocked()),
+            else => unreachable,
+        };
+    }
+
+    pub fn writeColorPalette(self: *Ppu, addr: u16, value: u8) void {
+        switch (addr) {
+            0xFF68 => self.bg_palettes.writeSpec(value),
+            0xFF69 => self.bg_palettes.writeData(value, self.palettesLocked()),
+            0xFF6A => self.obj_palettes.writeSpec(value),
+            0xFF6B => self.obj_palettes.writeData(value, self.palettesLocked()),
+            else => unreachable,
+        }
     }
 
     /// Fait avancer le PPU de `dots` cycles d'horloge.
@@ -779,6 +868,65 @@ test "fond : la banque 1 n'est pas dessinée, même choisie par VBK" {
     ppu.renderLine();
     // La tilemap de la banque 0 dit tuile 0, vide.
     try expectEqualSlices(u2, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, ppu.framebuffer[0][0..8]);
+}
+
+test "palettes couleur : le fond démarre en blanc, les sprites en noir" {
+    const ppu: Ppu = .{};
+    for (0..8) |p| for (0..4) |n| {
+        try std.testing.expectEqual(white, ppu.bg_palettes.color(@intCast(p), @intCast(n)));
+        try std.testing.expectEqual(@as(Rgb555, 0), ppu.obj_palettes.color(@intCast(p), @intCast(n)));
+    };
+    try std.testing.expectEqual(white, ppu.color_framebuffer[0][0]);
+}
+
+test "palettes couleur : BCPS choisit l'octet, bit 6 lu à 1" {
+    var ppu: Ppu = .{};
+    ppu.lcdc = 0; // écran éteint : jamais en mode 3
+    try std.testing.expectEqual(@as(u8, 0x40), ppu.readColorPalette(0xFF68));
+    ppu.writeColorPalette(0xFF68, 0x3F | 0x40); // bit 6 ignoré
+    try std.testing.expectEqual(@as(u8, 0x7F), ppu.readColorPalette(0xFF68));
+    ppu.writeColorPalette(0xFF68, 0x85);
+    try std.testing.expectEqual(@as(u8, 0xC5), ppu.readColorPalette(0xFF68));
+}
+
+test "palettes couleur : auto-incrément après écriture, pas après lecture" {
+    var ppu: Ppu = .{};
+    ppu.lcdc = 0;
+    // Palette 2, couleur 1 = octet 2 × 8 + 1 × 2 = 18. Rouge pur : 0x001F.
+    ppu.writeColorPalette(0xFF68, 0x80 | 18);
+    ppu.writeColorPalette(0xFF69, 0x1F);
+    ppu.writeColorPalette(0xFF69, 0x00);
+    try std.testing.expectEqual(@as(u8, 0xC0 | 20), ppu.readColorPalette(0xFF68));
+    try std.testing.expectEqual(@as(Rgb555, 0x001F), ppu.bg_palettes.color(2, 1));
+
+    // Bleu pur (0x7C00) en sprites, palette 7 couleur 3 = octets 62-63.
+    ppu.writeColorPalette(0xFF6A, 0x80 | 62);
+    ppu.writeColorPalette(0xFF6B, 0x00);
+    ppu.writeColorPalette(0xFF6B, 0xFC); // bit 15 à 1 : ignoré
+    try std.testing.expectEqual(@as(Rgb555, 0x7C00), ppu.obj_palettes.color(7, 3));
+    // L'index fait le tour : 63 + 1 = 0.
+    try std.testing.expectEqual(@as(u8, 0xC0), ppu.readColorPalette(0xFF6A));
+
+    // Sans le bit 7, l'index ne bouge pas ; la lecture ne le fait jamais.
+    ppu.writeColorPalette(0xFF6A, 62);
+    ppu.writeColorPalette(0xFF6B, 0x12);
+    try std.testing.expectEqual(@as(u8, 0x12), ppu.readColorPalette(0xFF6B));
+    try std.testing.expectEqual(@as(u8, 0x12), ppu.readColorPalette(0xFF6B));
+    try std.testing.expectEqual(@as(u8, 0x40 | 62), ppu.readColorPalette(0xFF6A));
+}
+
+test "palettes couleur : inaccessibles pendant le mode 3" {
+    var ppu: Ppu = .{};
+    _ = ppu.tick(80); // ligne 0, début du mode 3
+    try std.testing.expectEqual(Mode.drawing, ppu.mode);
+    ppu.writeColorPalette(0xFF68, 0x80);
+    try std.testing.expectEqual(@as(u8, 0xFF), ppu.readColorPalette(0xFF69));
+    ppu.writeColorPalette(0xFF69, 0x00); // perdue, mais l'index avance
+    try std.testing.expectEqual(@as(u8, 0xC1), ppu.readColorPalette(0xFF68));
+    try std.testing.expectEqual(white, ppu.bg_palettes.color(0, 0));
+    // Les registres xCPS restent accessibles.
+    _ = ppu.tick(172); // mode 0
+    try std.testing.expectEqual(@as(u8, 0x7F), ppu.readColorPalette(0xFF69));
 }
 
 test "fond : tuile 1 en 0x8010, tilemap 0x9800" {

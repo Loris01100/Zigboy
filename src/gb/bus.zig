@@ -201,6 +201,7 @@ pub const Bus = struct {
             // Registres de la GBC : absents sur Game Boy, lus 0xFF.
             0xFF4F => if (self.model == .cgb) self.ppu.readVbk() else 0xFF,
             // Seuls les bits 0 à 2 existent.
+            0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.readColorPalette(addr) else 0xFF,
             0xFF70 => if (self.model == .cgb) 0xF8 | @as(u8, self.wram_bank) else 0xFF,
             else => self.unimplementedRead(),
         };
@@ -236,6 +237,7 @@ pub const Bus = struct {
             0xFF46 => self.oamDma(value),
             0xFF40...0xFF45, 0xFF47...0xFF4B => self.requestPpuInterrupts(self.ppu.write(addr, value)),
             0xFF4F => if (self.model == .cgb) self.ppu.writeVbk(value),
+            0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.writeColorPalette(addr, value),
             // Choisir la banque 0 donne la banque 1.
             0xFF70 => if (self.model == .cgb) {
                 self.wram_bank = @max(1, @as(u3, @truncate(value)));
@@ -389,6 +391,41 @@ test "mode DMG : SVBK et VBK lus 0xFF, écritures sans effet" {
     try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF4F));
     try std.testing.expectEqual(@as(u8, 0x33), bus.read(0xD000));
     try std.testing.expectEqual(@as(u8, 0x44), bus.read(0x8000));
+}
+
+test "palettes couleur via le bus : BCPS/BCPD, OCPS/OCPD" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.ppu.lcdc = 0; // pas de mode 3 qui bloque l'accès
+
+    bus.write(0xFF68, 0x80);
+    bus.write(0xFF69, 0xE0);
+    bus.write(0xFF69, 0x03); // palette 0, couleur 0 = vert pur (0x03E0)
+    try std.testing.expectEqual(@as(u8, 0xC2), bus.read(0xFF68));
+    try std.testing.expectEqual(@as(u15, 0x03E0), bus.ppu.bg_palettes.color(0, 0));
+
+    bus.write(0xFF6A, 0x05);
+    bus.write(0xFF6B, 0x5A);
+    try std.testing.expectEqual(@as(u8, 0x45), bus.read(0xFF6A));
+    try std.testing.expectEqual(@as(u8, 0x5A), bus.read(0xFF6B));
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "mode DMG : registres de palettes couleur lus 0xFF, écritures sans effet" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+    bus.ppu.lcdc = 0;
+
+    bus.write(0xFF68, 0x80);
+    bus.write(0xFF69, 0x00);
+    bus.write(0xFF6A, 0x80);
+    bus.write(0xFF6B, 0x12);
+    for (0xFF68..0xFF6C) |addr| {
+        try std.testing.expectEqual(@as(u8, 0xFF), bus.read(@intCast(addr)));
+    }
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.ppu.bg_palettes.data[0]);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.obj_palettes.data[0]);
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
 }
 
 test "écriture dans la zone ROM : rien ne change" {
