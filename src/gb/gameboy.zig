@@ -60,7 +60,15 @@ pub const GameBoy = struct {
     ///
     /// Les interruptions levées pendant ce tick (débordement de TIMA...)
     /// sont dans IF : le CPU les verra au début du `step` suivant.
+    ///
+    /// Tant que le HDMA bloque le CPU, chaque appel ne fait passer qu'un
+    /// M-cycle, sans instruction.
     pub fn step(self: *GameBoy) cpu.Error!u8 {
+        if (self.bus.dma_stall > 0) {
+            self.bus.dma_stall -= 1;
+            self.bus.tick(1);
+            return 1;
+        }
         const m_cycles = try self.cpu.step(&self.bus);
         self.bus.tick(m_cycles);
         return m_cycles;
@@ -134,6 +142,20 @@ test "step : exécute une instruction et fait avancer le timer d'autant" {
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.read(0xFF04));
     _ = try gameboy.step();
     try std.testing.expectEqual(@as(u8, 1), gameboy.bus.read(0xFF04));
+}
+
+test "step : le HDMA général bloque le CPU, le reste de la machine tourne" {
+    var buf: [32 * 1024]u8 = undefined;
+    // 0x0100 : LD A,0x00 ; LDH (0x55),A (copie d'un bloc) ; NOP.
+    var gameboy = GameBoy.initModel(try testRom(&buf, &.{ 0x3E, 0x00, 0xE0, 0x55, 0x00 }), .cgb);
+    _ = try gameboy.step();
+    try std.testing.expectEqual(@as(u8, 3), try gameboy.step());
+    const counter = gameboy.bus.timer.counter;
+    for (0..8) |_| try std.testing.expectEqual(@as(u8, 1), try gameboy.step());
+    try std.testing.expectEqual(@as(u16, 0x0104), gameboy.cpu.pc);
+    try std.testing.expectEqual(counter +% 8 * 4, gameboy.bus.timer.counter);
+    _ = try gameboy.step();
+    try std.testing.expectEqual(@as(u16, 0x0105), gameboy.cpu.pc);
 }
 
 test "step : le débordement de TIMA réveille HALT et déclenche l'interruption" {

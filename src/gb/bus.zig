@@ -61,6 +61,13 @@ pub const Bus = struct {
     /// En double vitesse, l'APU avance d'un M-cycle (de vitesse normale)
     /// tous les deux M-cycles du CPU : le M-cycle en attente.
     apu_half_cycle: u1 = 0,
+    /// HDMA (0xFF51..0xFF55), GBC seulement. Pas encore dans les
+    /// sauvegardes d'état.
+    hdma: Hdma = .{},
+    /// M-cycles pendant lesquels le HDMA bloque encore le CPU : le
+    /// `GameBoy.step` suivant les fait passer avant la prochaine
+    /// instruction.
+    dma_stall: u16 = 0,
     ie: u8 = 0,
     /// P1/JOYP (0xFF00) : état des touches et sélection du groupe.
     joypad: Joypad = .{},
@@ -186,7 +193,9 @@ pub const Bus = struct {
         } else self.apu.tick(m_cycles);
         // 4 dots (cycles d'horloge) par M-cycle, 2 en double vitesse.
         const dots: u16 = if (self.double_speed) 2 else 4;
-        self.requestPpuInterrupts(self.ppu.tick(@as(u16, m_cycles) * dots));
+        const irq = self.ppu.tick(@as(u16, m_cycles) * dots);
+        self.requestPpuInterrupts(irq);
+        if (irq.hblank and self.hdma.active) self.hdmaBlock();
     }
 
     /// Appelée par l'instruction STOP : si KEY1 demande un changement de
@@ -239,6 +248,9 @@ pub const Bus = struct {
             // Seuls les bits 0 et 7 de KEY1 existent.
             0xFF4D => if (self.model == .cgb) 0x7E | @as(u8, @intFromBool(self.double_speed)) << 7 | @intFromBool(self.speed_switch_armed) else self.unimplementedRead(),
             0xFF4F => if (self.model == .cgb) self.ppu.readVbk() else 0xFF,
+            // HDMA1 à HDMA4 sont en écriture seule.
+            0xFF51...0xFF54 => if (self.model == .cgb) 0xFF else self.unimplementedRead(),
+            0xFF55 => if (self.model == .cgb) self.hdma.readHdma5() else self.unimplementedRead(),
             // Seuls les bits 0 à 2 existent.
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.readColorPalette(addr) else 0xFF,
             0xFF6C => if (self.model == .cgb) self.ppu.readOpri() else 0xFF,
@@ -283,6 +295,11 @@ pub const Bus = struct {
                 self.unimplemented_io_accesses += 1;
             },
             0xFF4F => if (self.model == .cgb) self.ppu.writeVbk(value),
+            0xFF51...0xFF55 => if (self.model == .cgb) {
+                self.writeHdma(addr, value);
+            } else {
+                self.unimplemented_io_accesses += 1;
+            },
             0xFF68...0xFF6B => if (self.model == .cgb) self.ppu.writeColorPalette(addr, value),
             0xFF6C => if (self.model == .cgb) self.ppu.writeOpri(value),
             // Choisir la banque 0 donne la banque 1.
@@ -291,6 +308,61 @@ pub const Bus = struct {
             },
             else => self.unimplemented_io_accesses += 1,
         }
+    }
+
+    fn writeHdma(self: *Bus, addr: u16, value: u8) void {
+        const h = &self.hdma;
+        switch (addr) {
+            0xFF51 => h.src = @as(u16, value) << 8 | (h.src & 0x00F0),
+            // Les 4 bits bas des adresses sont ignorés : on copie des
+            // blocs de 16 octets alignés.
+            0xFF52 => h.src = (h.src & 0xFF00) | (value & 0xF0),
+            // La destination est toujours dans la VRAM (13 bits).
+            0xFF53 => h.dst = 0x8000 | @as(u16, value & 0x1F) << 8 | (h.dst & 0x00F0),
+            0xFF54 => h.dst = (h.dst & 0xFF00) | (value & 0xF0),
+            0xFF55 => {
+                // Bit 7 à 0 pendant une copie H-Blank : on l'arrête. Les
+                // blocs restants se relisent dans HDMA5.
+                if (h.active and value & 0x80 == 0) {
+                    h.active = false;
+                    return;
+                }
+                h.length = @truncate(value);
+                if (value & 0x80 == 0) {
+                    // Mode général : tout, tout de suite.
+                    h.active = true;
+                    while (h.active) self.hdmaBlock();
+                } else {
+                    // Mode H-Blank : un bloc à chaque entrée en mode 0.
+                    // Écran éteint, il n'y en aura pas : le premier bloc
+                    // part tout de suite.
+                    h.active = true;
+                    if (!self.ppu.enabled()) self.hdmaBlock();
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Copie un bloc de 16 octets du HDMA vers la VRAM (banque choisie
+    /// par VBK) et bloque le CPU le temps de la copie : 8 M-cycles,
+    /// 16 en double vitesse (la copie ne va pas plus vite).
+    fn hdmaBlock(self: *Bus) void {
+        const h = &self.hdma;
+        for (0..16) |i| {
+            const offset: u16 = @intCast(i);
+            // Au-delà de 0xDFFF, la source retombe sur la RAM de la
+            // cartouche (0xA000..0xBFFF), jamais sur l'OAM ni les E/S.
+            const src = h.src +% offset;
+            const byte = self.read(if (src >= 0xE000) src - 0x4000 else src);
+            self.ppu.vram[self.ppu.vramIndex(h.dst + offset)] = byte;
+        }
+        h.src +%= 16;
+        h.dst = 0x8000 | ((h.dst + 16) & 0x1FFF);
+        self.dma_stall += if (self.double_speed) 16 else 8;
+        if (h.length == 0) h.active = false;
+        // 0 devient 0x7F : HDMA5 se lira 0xFF, copie finie.
+        h.length -%= 1;
     }
 
     /// DMA OAM : copie les 160 octets situés à partir de `value << 8`
@@ -304,6 +376,26 @@ pub const Bus = struct {
         for (&self.ppu.oam, 0..) |*byte, i| {
             byte.* = self.read(src + @as(u16, @intCast(i)));
         }
+    }
+};
+
+/// HDMA : copie de la mémoire vers la VRAM par blocs de 16 octets, en
+/// mode général (tout d'un coup) ou H-Blank (un bloc par ligne visible).
+pub const Hdma = struct {
+    /// Prochaine adresse source (HDMA1-2), multiple de 16.
+    src: u16 = 0,
+    /// Prochaine adresse de destination (HDMA3-4), de 0x8000 à 0x9FF0.
+    dst: u16 = 0x8000,
+    /// HDMA5 bits 0-6 : le nombre de blocs restants, moins 1. Vaut 0x7F
+    /// quand la copie est finie.
+    length: u7 = 0x7F,
+    /// Une copie est en cours.
+    active: bool = false,
+
+    /// HDMA5 : bit 7 à 0 si une copie H-Blank est en cours, à 1 sinon
+    /// (finie ou arrêtée) ; bits 0-6 : `length`. Donc 0xFF une fois finie.
+    fn readHdma5(self: *const Hdma) u8 {
+        return @as(u8, @intFromBool(!self.active)) << 7 | self.length;
     }
 };
 
@@ -809,4 +901,106 @@ test "double vitesse : le séquenceur de l'APU avance tous les 4096 M-cycles" {
     bus.timer.counter = 0x2000;
     bus.write(0xFF04, 0);
     try std.testing.expectEqual(@as(u3, 2), bus.apu.frame_step);
+}
+
+/// Remplit 0xC000.. de `n` octets 0, 1, 2... et programme le HDMA de
+/// 0xC000 vers 0x8800.
+fn setupHdma(bus: *Bus, n: usize) void {
+    for (0..n) |i| bus.write(0xC000 + @as(u16, @intCast(i)), @truncate(i));
+    bus.write(0xFF51, 0xC0);
+    bus.write(0xFF52, 0x0F); // les 4 bits bas sont ignorés
+    bus.write(0xFF53, 0xE8); // les 3 bits hauts aussi : 0x8800
+    bus.write(0xFF54, 0x00);
+}
+
+test "HDMA général : copie immédiate vers la banque de VBK, CPU bloqué" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    setupHdma(&bus, 0x30);
+    bus.write(0xFF4F, 1);
+    bus.write(0xFF55, 0x02); // 3 blocs
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF55));
+    try std.testing.expectEqual(@as(u16, 3 * 8), bus.dma_stall);
+    for (0..0x30) |i| try std.testing.expectEqual(@as(u8, @truncate(i)), bus.ppu.vram[0x2000 + 0x0800 + i]);
+    // Rien dans la banque 0, rien après le dernier bloc.
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0801]);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x2000 + 0x0830]);
+    // HDMA1 à HDMA4 se lisent 0xFF.
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF51));
+}
+
+test "HDMA général : 16 M-cycles par bloc en double vitesse" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.double_speed = true;
+    setupHdma(&bus, 0x10);
+    bus.write(0xFF55, 0x00);
+    try std.testing.expectEqual(@as(u16, 16), bus.dma_stall);
+}
+
+test "HDMA H-Blank : un bloc par entrée en mode 0, HDMA5 compte les blocs" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.write(0xFF40, 0x91); // écran allumé
+    setupHdma(&bus, 0x30);
+    bus.write(0xFF55, 0x82); // 3 blocs, mode H-Blank
+    try std.testing.expectEqual(@as(u8, 0x02), bus.read(0xFF55));
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0801]);
+
+    // Mode 0 de la ligne 0 au dot 252 : 63 M-cycles.
+    for (0..62) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0801]);
+    bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 1), bus.ppu.vram[0x0801]);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0811]);
+    try std.testing.expectEqual(@as(u8, 0x01), bus.read(0xFF55));
+    try std.testing.expectEqual(@as(u16, 8), bus.dma_stall);
+
+    // Une ligne plus tard, le deuxième bloc.
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0x11), bus.ppu.vram[0x0811]);
+    try std.testing.expectEqual(@as(u8, 0x00), bus.read(0xFF55));
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0x2F), bus.ppu.vram[0x082F]);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF55));
+    // Fini : plus rien n'est copié.
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0830]);
+}
+
+test "HDMA H-Blank : écrire 0 dans le bit 7 de HDMA5 arrête la copie" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.write(0xFF40, 0x91);
+    setupHdma(&bus, 0x30);
+    bus.write(0xFF55, 0x82);
+    for (0..63) |_| bus.tick(1); // un bloc
+    bus.write(0xFF55, 0x00);
+    // Arrêtée : bit 7 à 1, il restait 2 blocs.
+    try std.testing.expectEqual(@as(u8, 0x81), bus.read(0xFF55));
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0800]);
+    try std.testing.expectEqual(@as(u8, 0x0F), bus.ppu.vram[0x080F]);
+    for (0..114) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0811]);
+}
+
+test "HDMA H-Blank écran éteint : le premier bloc part tout de suite" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+    bus.write(0xFF40, 0x11); // écran éteint
+    setupHdma(&bus, 0x20);
+    bus.write(0xFF55, 0x81);
+    try std.testing.expectEqual(@as(u8, 0x0F), bus.ppu.vram[0x080F]);
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x0811]);
+    try std.testing.expectEqual(@as(u8, 0x00), bus.read(0xFF55));
+}
+
+test "mode DMG : registres HDMA absents" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+    setupHdma(&bus, 0x10);
+    bus.write(0xFF55, 0x00);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF55));
+    try std.testing.expectEqual(@as(u8, 0), bus.ppu.vram[0x080F]);
+    try std.testing.expectEqual(@as(u16, 0), bus.dma_stall);
 }

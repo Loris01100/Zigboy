@@ -68,6 +68,9 @@ pub const Interrupts = struct {
     vblank: bool = false,
     /// Front montant du fil d'interruption STAT.
     stat: bool = false,
+    /// Pas une interruption : le PPU vient d'entrer en mode 0 (H-Blank)
+    /// sur une ligne visible. Le HDMA du mode H-Blank copie alors un bloc.
+    hblank: bool = false,
 };
 
 pub const dots_per_line = 456;
@@ -427,6 +430,7 @@ pub const Ppu = struct {
             drawing_end => if (visible) {
                 self.renderLine();
                 self.mode = .hblank;
+                irq.hblank = true;
             },
             dots_per_line => {
                 self.dot = 0;
