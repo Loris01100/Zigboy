@@ -1,6 +1,6 @@
 ---
 name: test-jeu
-description: Ajoute ou met à jour un test de jeu rejoué au joypad (tests/tetris.zig, tests/pokemon.zig, ou un nouveau jeu) : script, macros, points de contrôle « check NOM HASH » et leur empreinte Wyhash. À utiliser quand l'utilisateur veut couvrir un nouvel écran ou un nouveau jeu, ou quand un check échoue après une modification du PPU, du CPU ou du timing.
+description: Ajoute ou met à jour un test de jeu rejoué au joypad (tests/tetris.zig, tests/pokemon.zig, tests/crystal.zig, ou un nouveau jeu) : script, macros, points de contrôle « check NOM HASH » et leur empreinte Wyhash. À utiliser quand l'utilisateur veut couvrir un nouvel écran ou un nouveau jeu, ou quand un check échoue après une modification du PPU, du CPU ou du timing.
 ---
 
 # Tests de jeux rejoués (tests/script.zig)
@@ -18,7 +18,7 @@ le dépôt**. Seules les empreintes de 64 bits sont commitées. Les fichiers
 
 1. Écrire le script jusqu'à l'écran voulu, terminé par
    `check NOM 0` (empreinte volontairement fausse).
-2. Lancer la cible du jeu (`zig build tetris`, `zig build pokemon`) : la
+2. Lancer la cible du jeu (`zig build tetris`, `zig build pokemon`, `zig build crystal`) : la
    ROM doit être dans `roms/`, sinon le test est sauté sans rien dire.
 3. Le message donne l'empreinte réelle, le numéro d'image et le chemin du
    `.ppm`. **Demander à l'utilisateur de regarder l'image** et de
@@ -54,7 +54,7 @@ de DIV). Recaler les checks suivants de la même façon.
    `b.step("<jeu>", "<description en français>")`.
 3. Mettre à jour la liste des commandes dans CLAUDE.md et le README.
 
-Limite actuelle : `script.play` démarre en `GameBoy.init`, donc en mode
-DMG, et compare un framebuffer de nuances `u2`. Un jeu Game Boy Color
-demanderait d'étendre script.zig (modèle détecté, framebuffer couleur) :
-le proposer à l'utilisateur avant de le faire.
+Modèle : `script.play` lit l'en-tête de la ROM (`Model.detect`). Un jeu
+Game Boy Color tourne en mode GBC et l'empreinte porte sur
+`color_framebuffer` (RGB555) ; un jeu Game Boy, sur `framebuffer` (nuances
+`u2`). Exemple GBC : tests/crystal.zig.

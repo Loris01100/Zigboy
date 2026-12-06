@@ -1,4 +1,5 @@
-//! Pilote automatique commun aux tests de jeux (tetris.zig, pokemon.zig) :
+//! Pilote automatique commun aux tests de jeux (tetris.zig, pokemon.zig,
+//! crystal.zig) :
 //! rejoue un script de joypad image par image et compare l'écran à des
 //! points de contrôle.
 //!
@@ -8,6 +9,10 @@
 //! framebuffer à la valeur relevée quand l'écran a été vérifié à l'œil.
 //! Pas d'image de référence dans le dépôt : les jeux ne sont pas libres,
 //! une empreinte de 64 bits ne contient rien d'eux.
+//!
+//! Le modèle suit l'en-tête de la ROM (`Model.detect`) : un jeu GBC tourne
+//! en mode GBC et l'empreinte porte sur `color_framebuffer` (RGB555),
+//! un jeu Game Boy sur `framebuffer` (nuances 0 à 3).
 //!
 //! En cas d'écart, l'image obtenue est écrite dans <nom>-<point>.ppm. Si
 //! le changement est voulu (correction du PPU par exemple), vérifier
@@ -48,7 +53,8 @@ pub fn play(name: []const u8, rom_path: []const u8, script: []const u8, macros: 
 
     const gameboy = try allocator.create(gb.GameBoy);
     defer allocator.destroy(gameboy);
-    gameboy.* = gb.GameBoy.init(try gb.Cartridge.init(rom));
+    const model = gb.Model.detect((try gb.cartridge.Header.parse(rom)).cgb_flag);
+    gameboy.* = gb.GameBoy.initModel(try gb.Cartridge.init(rom), model);
 
     var player: Player = .{ .gameboy = gameboy, .name = name, .macros = macros };
     try player.run(script, true);
@@ -97,14 +103,14 @@ const Player = struct {
     }
 
     fn check(self: *Player, point: []const u8, expected: u64) !void {
-        const framebuffer = &self.gameboy.bus.ppu.framebuffer;
-        const actual = screenHash(framebuffer);
+        const ppu = &self.gameboy.bus.ppu;
+        const actual = if (ppu.cgb) colorScreenHash(&ppu.color_framebuffer) else screenHash(&ppu.framebuffer);
         if (actual == expected) return;
         self.mismatches += 1;
         const allocator = std.testing.allocator;
         const path = try std.fmt.allocPrint(allocator, "{s}-{s}.ppm", .{ self.name, point });
         defer allocator.free(path);
-        try writeScreen(framebuffer, path);
+        try writeScreen(ppu, path);
         std.debug.print("\n{s}, « {s} » (image {d}) : empreinte {X:0>16}, {X:0>16} attendue, écran écrit dans {s}\n", .{ self.name, point, self.frame, actual, expected, path });
     }
 
@@ -146,12 +152,27 @@ fn screenHash(framebuffer: *const [height][width]u2) u64 {
     return hasher.final();
 }
 
-fn writeScreen(framebuffer: *const [height][width]u2, path: []const u8) !void {
+/// Empreinte de l'écran GBC : chaque couleur RGB555 sur deux octets
+/// (petit-boutiste), ligne par ligne, pour la même raison.
+fn colorScreenHash(framebuffer: *const [height][width]gb.ppu.Rgb555) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (framebuffer) |row| {
+        var bytes: [width * 2]u8 = undefined;
+        for (row, 0..) |color, x| std.mem.writeInt(u16, bytes[2 * x ..][0..2], color, .little);
+        hasher.update(&bytes);
+    }
+    return hasher.final();
+}
+
+fn writeScreen(ppu: *const gb.ppu.Ppu, path: []const u8) !void {
     const io = std.testing.io;
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
     var buf: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buf);
-    try gb.writePpm(framebuffer, &file_writer.interface);
+    if (ppu.cgb)
+        try gb.ppm.writePpmColor(&ppu.color_framebuffer, &file_writer.interface)
+    else
+        try gb.writePpm(&ppu.framebuffer, &file_writer.interface);
     try file_writer.interface.flush();
 }

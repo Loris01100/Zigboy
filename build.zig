@@ -173,6 +173,23 @@ pub fn build(b: *std.Build) void {
     const pokemon_step = b.step("pokemon", "Rejoue l'intro de Pokémon Rouge et compare l'écran");
     pokemon_step.dependOn(&pokemon_cmd.step);
 
+    // zig build crystal : nouvelle partie de Pokémon Cristal, en mode GBC
+    // (tests/crystal.zig). Comme Tetris : sauté si la ROM manque.
+    const crystal_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/crystal.zig"),
+            .target = target,
+            .optimize = safe_optimize,
+            .imports = &.{.{ .name = "gb", .module = gb_safe }},
+        }),
+    });
+    const crystal_cmd = b.addRunArtifact(crystal_tests);
+    crystal_cmd.setCwd(b.path("."));
+    crystal_cmd.has_side_effects = true;
+    test_step.dependOn(&crystal_cmd.step);
+    const crystal_step = b.step("crystal", "Rejoue une nouvelle partie de Pokémon Cristal (GBC) et compare l'écran");
+    crystal_step.dependOn(&crystal_cmd.step);
+
     // zig build sst [-- 27 cb37] : SingleStepTests du CPU.
     // Données à cloner dans test-roms/sm83 (ignoré par git, voir tests/sst.zig).
     // Toujours en ReleaseSafe : 500 000 cas passent vite, et les

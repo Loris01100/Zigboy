@@ -31,9 +31,10 @@ zig build acid2     # dmg-acid2 et cgb-acid2, comparés pixel par pixel aux imag
 zig build mooneye   # ROMs mooneye : MBC, timer, ppu/stat_lyc_onoff
 zig build tetris    # parties de Tetris rejouées (ROM dans roms/)
 zig build pokemon   # intro de Pokémon Rouge rejouée (ROM dans roms/)
+zig build crystal   # nouvelle partie de Pokémon Cristal rejouée, en mode GBC (ROM dans roms/)
 ```
 
-Les ROMs Blargg (`cpu_instrs`, `instr_timing`, `dmg_sound`, `oam_bug`…) sont lancées par `zig build test`. Un test dont la ROM manque est sauté, sauf avec `-Drequire-test-roms` (utilisé en CI) : il échoue alors. Tetris et Pokémon sont toujours sautés sans leur ROM, puisque la CI ne les a pas.
+Les ROMs Blargg (`cpu_instrs`, `instr_timing`, `dmg_sound`, `oam_bug`…) sont lancées par `zig build test`. Un test dont la ROM manque est sauté, sauf avec `-Drequire-test-roms` (utilisé en CI) : il échoue alors. Tetris, Pokémon Rouge et Pokémon Cristal sont toujours sautés sans leur ROM, puisque la CI ne les a pas.
 
 Récupération des ROMs de test (les mêmes commandes que la [CI](.github/workflows/ci.yml)) :
 

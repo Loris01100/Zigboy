@@ -53,3 +53,17 @@ jobs:
 
       - name: Tests
         run: zig build test -Drequire-test-roms --summary all
+
+      # SingleStepTests du CPU (160 Mo de JSON) : commit figé, pour qu'un
+      # changement des données en amont ne casse pas la CI. `zig build sst`
+      # n'est pas dans `zig build test` (c'est un exécutable, pas un test) :
+      # il sort en erreur si un opcode échoue ou si aucune donnée n'est lue.
+      - name: SingleStepTests (données)
+        shell: bash
+        run: |
+          git init -q test-roms/sm83
+          git -C test-roms/sm83 fetch -q --depth 1 https://github.com/SingleStepTests/sm83.git f9c30210245dd691661db39f5ace022c465ecc2f
+          git -C test-roms/sm83 checkout -q FETCH_HEAD
+
+      - name: SingleStepTests
+        run: zig build sst
