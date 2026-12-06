@@ -313,7 +313,7 @@ pub const Bus = struct {
                 // vaut 1 est aussi un front descendant pour le séquenceur
                 // de l'APU.
                 if (addr == 0xFF04 and self.timer.counter & self.frameSequencerBit() != 0) self.apu.clockFrameSequencer();
-                if (self.timer.write(addr, value)) self.requestInterrupt(.timer);
+                self.timer.write(addr, value);
             },
             0xFF0F => self.if_ = value & 0x1F,
             0xFF10...0xFF3F => self.apu.write(addr, value),
@@ -690,8 +690,9 @@ test "timer : débordement de TIMA via le bus -> IF bit 2" {
     bus.write(0xFF06, 0x10); // TMA
     bus.write(0xFF05, 0xFF); // TIMA
     bus.write(0xFF07, 0x05); // actif, bit 3 : +1 tous les 4 M-cycles
-    bus.tick(3);
+    bus.tick(4); // débordement : TIMA vaut 00 pendant un M-cycle
     try std.testing.expectEqual(@as(u8, 0), bus.if_);
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0xFF05));
     bus.tick(1);
     try std.testing.expectEqual(Interrupt.timer.mask(), bus.if_);
     try std.testing.expectEqual(@as(u8, 0x10), bus.read(0xFF05));

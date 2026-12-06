@@ -27,7 +27,7 @@ zig fmt build.zig src tests # formate le code (la CI fait --check)
 
 ```sh
 zig build acid2     # dmg-acid2 et cgb-acid2, comparés pixel par pixel aux images de référence
-zig build mooneye   # ROMs mooneye emulator-only (MBC)
+zig build mooneye   # ROMs mooneye : MBC, timer, ppu/stat_lyc_onoff
 zig build tetris    # parties de Tetris rejouées (ROM dans roms/)
 zig build pokemon   # intro de Pokémon Rouge rejouée (ROM dans roms/)
 ```

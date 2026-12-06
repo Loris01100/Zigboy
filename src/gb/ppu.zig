@@ -278,6 +278,10 @@ pub const Ppu = struct {
     /// État actuel du fil d'interruption STAT (le OU des sources activées).
     /// On le garde pour détecter le front montant.
     stat_line: bool = false,
+    /// Bit 2 de STAT (LY = LYC). La comparaison n'a lieu que l'écran
+    /// allumé : éteint, le bit garde sa dernière valeur, même si LYC
+    /// change ou si LY retombe à 0.
+    lyc_match: bool = true,
     /// BGP (0xFF47) : palette du fond. 0xFC = 3, 3, 3, 0 (indices 3 à 0).
     bgp: u8 = 0xFC,
     /// SCY, SCX (0xFF42, 0xFF43) : défilement du fond.
@@ -320,7 +324,9 @@ pub const Ppu = struct {
         try state.readFields(r, self, unsaved);
     }
 
-    const unsaved: []const []const u8 = &.{ "cgb", "opri" };
+    /// `lyc_match`, ajouté en version 7, est écrit à la fin du fichier
+    /// (voir `GameBoy.saveState`).
+    const unsaved: []const []const u8 = &.{ "cgb", "opri", "lyc_match" };
 
     /// Index dans `vram` de l'adresse CPU `addr` (0x8000..0x9FFF), dans
     /// la banque choisie par VBK.
@@ -405,18 +411,26 @@ pub const Ppu = struct {
 
     /// Le OU des sources d'interruption STAT activées.
     fn statConditions(self: *const Ppu) bool {
-        return (self.stat & stat_irq_hblank != 0 and self.mode == .hblank) or
+        // La ligne 0 qui suit l'allumage se lit en mode 0 jusqu'au dot 80
+        // (voir `write`), mais ce n'est pas un HBlank : pas d'interruption.
+        const hblank = self.mode == .hblank and self.dot >= drawing_end;
+        return (self.stat & stat_irq_hblank != 0 and hblank) or
             (self.stat & stat_irq_vblank != 0 and self.mode == .vblank) or
             (self.stat & stat_irq_oam != 0 and self.mode == .oam_scan) or
-            (self.stat & stat_irq_lyc != 0 and self.ly == self.lyc);
+            (self.stat & stat_irq_lyc != 0 and self.lyc_match);
     }
 
     /// Recalcule le fil STAT et lève l'interruption sur front montant.
     /// À appeler après tout ce qui peut changer une source : changement
     /// de mode ou de ligne, écriture dans LCDC, STAT ou LYC.
+    ///
+    /// Écran éteint, rien n'est recalculé : le bit LY = LYC et le fil
+    /// gardent leur valeur. Au rallumage, un front n'a lieu que si le fil
+    /// était bas (mooneye ppu/stat_lyc_onoff).
     fn updateStatLine(self: *Ppu, irq: *Interrupts) void {
-        // Écran éteint : le fil retombe, pour pouvoir remonter au rallumage.
-        const line = self.enabled() and self.statConditions();
+        if (!self.enabled()) return;
+        self.lyc_match = self.ly == self.lyc;
+        const line = self.statConditions();
         if (line and !self.stat_line) irq.stat = true;
         self.stat_line = line;
     }
@@ -653,7 +667,7 @@ pub const Ppu = struct {
         return switch (addr) {
             0xFF40 => self.lcdc,
             0xFF41 => blk: {
-                const coincidence: u8 = if (self.ly == self.lyc) stat_coincidence else 0;
+                const coincidence: u8 = if (self.lyc_match) stat_coincidence else 0;
                 break :blk 0x80 | self.stat | coincidence | @backingInt(self.mode);
             },
             0xFF42 => self.scy,
@@ -686,7 +700,9 @@ pub const Ppu = struct {
                     self.resetWindow();
                 } else if (!was_on and self.enabled()) {
                     // Rallumage : début de la ligne 0 (dot et LY déjà à 0).
-                    self.mode = .oam_scan;
+                    // Cette première ligne n'a pas de mode 2 : STAT lit
+                    // le mode 0 jusqu'au dot 80, où commence le mode 3.
+                    self.mode = .hblank;
                 }
             },
             // Seuls les bits 3 à 6 (sources de l'interruption STAT) s'écrivent.
@@ -941,15 +957,44 @@ test "rallumage : repart du dot 0 de la ligne 0" {
     gotoLine(&ppu, 120);
     _ = ppu.write(0xFF40, 0x11);
     _ = ppu.tick(1000);
-    _ = ppu.write(0xFF41, 0x20);
-    // Le fil remonte au rallumage (mode 2) : interruption.
-    try expectEqual(true, ppu.write(0xFF40, 0x91).stat);
-    try expectEqual(Mode.oam_scan, ppu.mode);
+    _ = ppu.write(0xFF41, 0x28);
+    // Pas de mode 2 sur la première ligne, et son mode 0 n'est pas un
+    // HBlank : aucune interruption au rallumage.
+    try expectEqual(false, ppu.write(0xFF40, 0x91).stat);
+    try expectEqual(Mode.hblank, ppu.mode);
     try expectEqual(@as(u8, 0), ppu.ly);
-    _ = ppu.tick(455);
+    _ = ppu.tick(80);
+    try expectEqual(Mode.drawing, ppu.mode);
+    try expectEqual(true, ppu.tick(172).stat); // le vrai HBlank
+    _ = ppu.tick(203);
     try expectEqual(@as(u8, 0), ppu.ly);
     _ = ppu.tick(1);
     try expectEqual(@as(u8, 1), ppu.ly);
+}
+
+test "écran éteint : le bit LY = LYC et le fil STAT gardent leur valeur" {
+    var ppu: Ppu = .{};
+    _ = ppu.write(0xFF45, 0x90);
+    _ = ppu.write(0xFF41, 0x40);
+    gotoLine(&ppu, 0x8F);
+    _ = ppu.tick(dots_per_line); // LY = 0x90
+    try expectEqual(@as(u8, 0x04), ppu.read(0xFF41) & 0x04);
+    _ = ppu.write(0xFF40, 0x11);
+    // LY retombe à 0, LYC change : le bit ne bouge pas.
+    try expectEqual(@as(u8, 0xC4), ppu.read(0xFF41));
+    try expectEqual(false, ppu.write(0xFF45, 0).stat);
+    try expectEqual(@as(u8, 0xC4), ppu.read(0xFF41));
+    // Rallumage avec LY = LYC = 0 : le fil était déjà haut, pas de front.
+    try expectEqual(false, ppu.write(0xFF40, 0x91).stat);
+    try expectEqual(@as(u8, 0xC4), ppu.read(0xFF41));
+
+    // Fil bas à l'extinction : le rallumage avec LY = LYC le fait monter.
+    _ = ppu.write(0xFF45, 1);
+    _ = ppu.write(0xFF40, 0x11);
+    _ = ppu.write(0xFF45, 0);
+    try expectEqual(@as(u8, 0xC0), ppu.read(0xFF41));
+    try expectEqual(true, ppu.write(0xFF40, 0x91).stat);
+    try expectEqual(@as(u8, 0xC4), ppu.read(0xFF41));
 }
 
 /// Tuile de test : chaque ligne vaut les couleurs 0, 1, 2, 3, 0, 1, 2, 3

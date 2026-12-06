@@ -1,5 +1,5 @@
 //! Harnais pour les ROMs de test mooneye (emulator-only/mbc1, mbc2 et mbc5,
-//! acceptance/boot_regs-dmgABC).
+//! acceptance/boot_regs-dmgABC, acceptance/timer, acceptance/ppu/stat_lyc_onoff).
 //!
 //! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
 //! moment, B, C, D, E, H, L valent 3, 5, 8, 13, 21, 34 (Fibonacci) si le
@@ -161,4 +161,52 @@ test "mbc5 rom_32Mb" {
 }
 test "mbc5 rom_64Mb" {
     try runMooneye(rom_dir ++ "emulator-only/mbc5/rom_64Mb.gb");
+}
+
+// acceptance/timer : tout le dossier.
+test "timer div_write" {
+    try runMooneye(rom_dir ++ "acceptance/timer/div_write.gb");
+}
+test "timer rapid_toggle" {
+    try runMooneye(rom_dir ++ "acceptance/timer/rapid_toggle.gb");
+}
+test "timer tim00" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim00.gb");
+}
+test "timer tim00_div_trigger" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim00_div_trigger.gb");
+}
+test "timer tim01" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim01.gb");
+}
+test "timer tim01_div_trigger" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim01_div_trigger.gb");
+}
+test "timer tim10" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim10.gb");
+}
+test "timer tim10_div_trigger" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim10_div_trigger.gb");
+}
+test "timer tim11" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim11.gb");
+}
+test "timer tim11_div_trigger" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tim11_div_trigger.gb");
+}
+test "timer tima_reload" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tima_reload.gb");
+}
+test "timer tima_write_reloading" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tima_write_reloading.gb");
+}
+test "timer tma_write_reloading" {
+    try runMooneye(rom_dir ++ "acceptance/timer/tma_write_reloading.gb");
+}
+
+// acceptance/ppu : seulement stat_lyc_onoff pour l'instant. Les autres
+// demandent un timing au dot près (accès mémoire au bon M-cycle de
+// l'instruction, durée du mode 3 selon SCX et les sprites...).
+test "ppu stat_lyc_onoff" {
+    try runMooneye(rom_dir ++ "acceptance/ppu/stat_lyc_onoff.gb");
 }

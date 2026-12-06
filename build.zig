@@ -115,7 +115,7 @@ pub fn build(b: *std.Build) void {
     const acid2_step = b.step("acid2", "Compare l'écran de dmg-acid2 et cgb-acid2 aux références");
     acid2_step.dependOn(&acid2_cmd.step);
 
-    // zig build mooneye : ROMs mooneye emulator-only/mbc1 (tests/mooneye.zig),
+    // zig build mooneye : ROMs mooneye MBC, timer et quelques autres (tests/mooneye.zig),
     // aussi dans `zig build test`. Mêmes règles que Blargg pour les ROMs.
     const mooneye_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -132,7 +132,7 @@ pub fn build(b: *std.Build) void {
     mooneye_cmd.setCwd(b.path("."));
     mooneye_cmd.has_side_effects = true;
     test_step.dependOn(&mooneye_cmd.step);
-    const mooneye_step = b.step("mooneye", "Lance les ROMs de test mooneye (MBC1)");
+    const mooneye_step = b.step("mooneye", "Lance les ROMs de test mooneye (MBC, timer, STAT)");
     mooneye_step.dependOn(&mooneye_cmd.step);
 
     // zig build tetris : parties de Tetris rejouées (tests/tetris.zig).
