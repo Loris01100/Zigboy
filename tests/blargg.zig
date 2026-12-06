@@ -175,7 +175,7 @@ fn runBlarggMemoryModel(path: []const u8, forced: ?gb.Model) !void {
     return error.BlarggFailed;
 }
 
-// 09, 10 et 12 sont laissées de côté : elles lisent, écrivent ou
+// Sur DMG, 09, 10 et 12 sont laissées de côté : elles lisent, écrivent ou
 // re-déclenchent la RAM d'onde pendant que le canal 3 joue, et le résultat
 // dépend du cycle d'horloge exact de l'accès dans l'instruction. Notre CPU
 // exécute une instruction d'un bloc, puis fait avancer l'APU.
@@ -211,8 +211,9 @@ test "dmg_sound 11-regs after power" {
 // --- cgb_sound -------------------------------------------------------------
 //
 // Les mêmes tests en mode GBC. 08 et 11 diffèrent de la DMG : l'extinction
-// y efface les compteurs de longueur. 09, 10 et 12 restent de côté, pour la
-// même raison que sur DMG.
+// y efface les compteurs de longueur. 09, 10 et 12 passent ici : sur GBC,
+// la RAM d'onde reste accessible pendant que le canal 3 joue, le résultat
+// ne dépend donc plus du M-cycle exact de l'accès.
 
 test "cgb_sound 01-registers" {
     try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/01-registers.gb");
@@ -238,8 +239,17 @@ test "cgb_sound 07-len sweep period sync" {
 test "cgb_sound 08-len ctr during power" {
     try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/08-len ctr during power.gb");
 }
+test "cgb_sound 09-wave read while on" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/09-wave read while on.gb");
+}
+test "cgb_sound 10-wave trigger while on" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/10-wave trigger while on.gb");
+}
 test "cgb_sound 11-regs after power" {
     try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/11-regs after power.gb");
+}
+test "cgb_sound 12-wave" {
+    try runBlarggMemory(rom_dir ++ "cgb_sound/rom_singles/12-wave.gb");
 }
 
 // --- oam_bug ---------------------------------------------------------------
