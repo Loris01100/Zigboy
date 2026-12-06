@@ -50,10 +50,11 @@ fn runBlargg(path: []const u8) !void {
     var seen_len: usize = 0;
     const outcome: Outcome = while (cycles < max_cycles) {
         // Une instruction, puis le timer avance d'autant qu'elle a duré.
-        cycles += gameboy.step() catch |err| {
-            std.debug.print("PC={X:0>4} : {s}\n", .{ gameboy.cpu.pc, @errorName(err) });
+        cycles += gameboy.step();
+        if (gameboy.cpu.locked) {
+            std.debug.print("PC={X:0>4} : CPU bloqué par un opcode illégal\n", .{gameboy.cpu.pc});
             break .cpu_error;
-        };
+        }
         const len = bus.serial.len;
         if (len != seen_len) {
             seen_len = len;
@@ -144,10 +145,11 @@ fn runBlarggMemory(path: []const u8) !void {
     var cycles: u64 = 0;
     var next_check: u64 = 0;
     const outcome: Outcome = while (cycles < max_cycles) {
-        cycles += gameboy.step() catch |err| {
-            std.debug.print("PC={X:0>4} : {s}\n", .{ gameboy.cpu.pc, @errorName(err) });
+        cycles += gameboy.step();
+        if (gameboy.cpu.locked) {
+            std.debug.print("PC={X:0>4} : CPU bloqué par un opcode illégal\n", .{gameboy.cpu.pc});
             break .cpu_error;
-        };
+        }
         // Lire la RAM à chaque instruction coûterait cher : toutes les
         // ~10 ms émulées suffisent.
         if (cycles < next_check) continue;

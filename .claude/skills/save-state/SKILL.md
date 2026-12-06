@@ -19,7 +19,8 @@ se décalent et se chargent de travers (ou sont refusés avec `InvalidState`).
    `src/gb/`, puis remonter la chaîne depuis `GameBoy.saveState`
    (src/gb/gameboy.zig). L'ordre actuel : en-tête (magic, version, CRC ROM,
    modèle), `cpu`, `bus` (wram, hram, registres, cart, joypad, timer, ppu,
-   apu), `cpu.speed_switch_pause`, `bus.serializeCgb`, `cart.serializeRtc`.
+   apu), `cpu.speed_switch_pause`, `bus.serializeCgb`, `cart.serializeRtc`,
+   `cpu.locked`.
 2. Repérer sa liste de champs exclus (`unsaved`, `not_saved`,
    `output_fields`, `&.{"pressed"}`...).
 

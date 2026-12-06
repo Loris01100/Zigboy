@@ -118,11 +118,11 @@ const Player = struct {
             ppu.frame_ready = false;
             var cycles: u32 = 0;
             while (!ppu.frame_ready and cycles < m_cycles_per_frame * @as(u32, if (gameboy.bus.double_speed) 2 else 1)) {
-                cycles += gameboy.step() catch |err| {
-                    const cpu = &gameboy.cpu;
-                    std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, gameboy.bus.read(cpu.pc), @errorName(err) });
-                    return err;
-                };
+                cycles += gameboy.step();
+                if (gameboy.cpu.locked) {
+                    std.debug.print("PC={X:0>4} : CPU bloqué par un opcode illégal\n", .{gameboy.cpu.pc});
+                    return error.CpuLocked;
+                }
             }
         }
         self.frame += n;

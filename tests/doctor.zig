@@ -83,10 +83,11 @@ pub fn main(init: std.process.Init) !void {
         const was_halted = cpu.halted;
         // Ce `step` prendra une interruption au lieu d'exécuter un opcode.
         const dispatch = cpu.ime and gameboy.bus.ie & gameboy.bus.if_ & 0x1F != 0;
-        _ = gameboy.step() catch |err| {
-            std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ pc, gameboy.bus.read(pc), @errorName(err) });
+        _ = gameboy.step();
+        if (cpu.locked) {
+            std.debug.print("PC={X:0>4} opcode {X:0>2} : CPU bloqué (opcode illégal)\n", .{ pc, gameboy.bus.read(pc) });
             break "erreur CPU";
-        };
+        }
         // Comme le journal de référence : pas de ligne au vecteur d'une
         // interruption (la prise en charge et la première instruction de
         // la routine tiennent en une ligne), et une seule ligne pour

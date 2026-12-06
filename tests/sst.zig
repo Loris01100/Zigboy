@@ -220,10 +220,11 @@ fn runCase(case: *const Case, report: bool) !bool {
         .stopped = false,
     };
 
-    const cycles = cpu.step(&bus) catch |err| {
-        if (report) std.debug.print("{s} : {s}\n", .{ case.name, @errorName(err) });
+    const cycles = cpu.step(&bus);
+    if (cpu.locked) {
+        if (report) std.debug.print("{s} : CPU bloqué (opcode illégal)\n", .{case.name});
         return false;
-    };
+    }
 
     const want = case.final;
     var ok = true;

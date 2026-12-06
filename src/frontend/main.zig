@@ -413,6 +413,8 @@ fn run(
     // ils changent (touche ou menu).
     var turbo = false;
     var turbo_hold = live.options.turbo_hold;
+    // CPU bloqué par un opcode illégal, tel qu'affiché dans le titre.
+    var locked = false;
     var frame_count: u64 = 0;
     while (true) {
         var event: c.SDL_Event = undefined;
@@ -517,7 +519,7 @@ fn run(
         const running = !ui.busy();
         const turbo_speed: pacing.Turbo = .{ .speed = live.options.turbo };
         if (running) {
-            try runFrame(gameboy);
+            runFrame(gameboy);
             frame_count += 1;
             fps_frames += 1;
             if (audio_stream) |stream| pushAudio(stream, &gameboy.bus.apu, turbo);
@@ -547,9 +549,16 @@ fn run(
             live.notice = "";
             live.title_dirty = true;
         }
+        // Opcode illégal : le CPU est figé (l'écran aussi), le son et la
+        // fenêtre continuent. Un chargement d'état peut le débloquer.
+        if (gameboy.cpu.locked != locked) {
+            locked = gameboy.cpu.locked;
+            if (locked) std.debug.print("CPU bloqué par un opcode illégal (PC={X:0>4})\n", .{gameboy.cpu.pc});
+            live.title_dirty = true;
+        }
         if (live.title_dirty) {
             live.title_dirty = false;
-            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, live.notice, running, turbo);
+            setTitle(window.?, title, fps, &live.options, now < live.volume_shown_until, live.notice, running, turbo, locked);
         }
 
         // FPS ci-dessus : images *émulées*, affichées ou non.
@@ -566,8 +575,8 @@ const volume_shown_ns = 2 * ns_per_s;
 const notice_shown_ns = 2 * ns_per_s;
 
 /// Titre de la fenêtre : le jeu, les FPS, puis l'état du son, le message
-/// en cours, l'accéléré et la pause.
-fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, notice: []const u8, running: bool, turbo: bool) void {
+/// en cours, le blocage du CPU, l'accéléré et la pause.
+fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const config.Config, show_volume: bool, notice: []const u8, running: bool, turbo: bool, locked: bool) void {
     var volume_buf: [24]u8 = undefined;
     const sound = if (options.muted)
         " - muet"
@@ -576,12 +585,13 @@ fn setTitle(window: *c.SDL_Window, title: []const u8, fps: f64, options: *const 
     else
         "";
     var buf: [160]u8 = undefined;
-    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}{s}{s}{s}", .{
+    const t = std.fmt.bufPrintSentinel(&buf, "Zigboy - {s} - {d:.1} FPS{s}{s}{s}{s}{s}{s}", .{
         title,
         fps,
         sound,
         if (notice.len > 0) " - " else "",
         notice,
+        if (locked) " - CPU bloqué" else "",
         if (turbo) " - turbo" else "",
         if (running) "" else " - pause",
     }, 0) catch return;
@@ -690,16 +700,12 @@ fn drawText(renderer: *c.SDL_Renderer, l: menu.Layout, color: palette.Rgba, x: i
 /// (LCDC bit 7), `frame_ready` ne passe jamais à `true` : on s'arrête
 /// alors après la durée d'une image, pour que la fenêtre reste réactive.
 /// En double vitesse (GBC), une image dure deux fois plus de M-cycles.
-fn runFrame(gameboy: *gb.GameBoy) !void {
+fn runFrame(gameboy: *gb.GameBoy) void {
     const ppu = &gameboy.bus.ppu;
     ppu.frame_ready = false;
     var cycles: u32 = 0;
     while (!ppu.frame_ready and cycles < m_cycles_per_frame * @as(u32, if (gameboy.bus.double_speed) 2 else 1)) {
-        cycles += gameboy.step() catch |err| {
-            const cpu = &gameboy.cpu;
-            std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, gameboy.bus.read(cpu.pc), @errorName(err) });
-            return err;
-        };
+        cycles += gameboy.step();
     }
 }
 

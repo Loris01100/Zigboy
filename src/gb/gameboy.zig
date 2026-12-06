@@ -63,13 +63,13 @@ pub const GameBoy = struct {
     ///
     /// Tant que le HDMA bloque le CPU, chaque appel ne fait passer qu'un
     /// M-cycle, sans instruction.
-    pub fn step(self: *GameBoy) cpu.Error!u8 {
+    pub fn step(self: *GameBoy) u8 {
         if (self.bus.dma_stall > 0) {
             self.bus.dma_stall -= 1;
             self.bus.tick(1);
             return 1;
         }
-        const m_cycles = try self.cpu.step(&self.bus);
+        const m_cycles = self.cpu.step(&self.bus);
         self.bus.tick(m_cycles);
         return m_cycles;
     }
@@ -78,11 +78,13 @@ pub const GameBoy = struct {
     // Fichier : "ZGBS", version (u16), CRC-32 de la ROM (u32), modèle
     // (u8), puis le CPU, le bus, et enfin ce qu'a ajouté la GBC : la pause
     // du changement de vitesse (u16) et `Bus.serializeCgb`, puis l'horloge
-    // de la cartouche s'il y en a une (voir les `serialize` de chaque
+    // de la cartouche s'il y en a une, et enfin le blocage du CPU par un
+    // opcode illégal (bool, version 6) (voir les `serialize` de chaque
     // composant et state.zig).
     //
-    // La version 4, sans l'horloge, se charge encore : l'horloge garde
-    // alors son heure actuelle. La version 3, sans modèle ni partie GBC,
+    // La version 5, sans le blocage, se charge encore : le CPU n'est
+    // alors pas bloqué. La version 4, sans l'horloge, aussi : l'horloge
+    // garde alors son heure actuelle. La version 3, sans modèle ni partie GBC,
     // aussi, mais seulement en mode DMG : en GBC, il manquerait la vitesse
     // et le HDMA.
     // Comme pour le .sav, le cœur ne touche pas au disque : le frontend
@@ -100,6 +102,7 @@ pub const GameBoy = struct {
         try state.write(w, &self.cpu.speed_switch_pause);
         try self.bus.serializeCgb(w);
         try self.bus.cart.serializeRtc(w);
+        try state.write(w, &self.cpu.locked);
     }
 
     /// Recharge un état écrit par `saveState`. Tout ou rien : en cas
@@ -135,6 +138,10 @@ pub const GameBoy = struct {
         // Avant la version 5, l'horloge de la cartouche n'était pas
         // sauvée : elle garde son heure actuelle.
         if (version >= 5) try next.bus.cart.deserializeRtc(&r);
+        // Avant la version 6, un opcode illégal arrêtait l'émulateur au
+        // lieu de bloquer le CPU : un état sauvé ne pouvait pas l'être.
+        next.cpu.locked = false;
+        if (version >= 6) try state.read(&r, &next.cpu.locked);
         if (r.bufferedLen() != 0) return error.InvalidState; // octets en trop
         self.* = next.*;
     }
@@ -165,14 +172,14 @@ test "step : exécute une instruction et fait avancer le timer d'autant" {
     // 0x0100 : NOP. 0x0101 : JP 0x0101 (4 M-cycles), en boucle.
     var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x00, 0xC3, 0x01, 0x01 }));
 
-    try std.testing.expectEqual(@as(u8, 1), try gameboy.step());
+    try std.testing.expectEqual(@as(u8, 1), gameboy.step());
     try std.testing.expectEqual(@as(u16, 0x0101), gameboy.cpu.pc);
     try std.testing.expectEqual(@as(u16, 4), gameboy.bus.timer.counter);
 
     // DIV avance tous les 64 M-cycles : 1 + 15 × 4 = 61, puis 65.
-    for (0..15) |_| try std.testing.expectEqual(@as(u8, 4), try gameboy.step());
+    for (0..15) |_| try std.testing.expectEqual(@as(u8, 4), gameboy.step());
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.read(0xFF04));
-    _ = try gameboy.step();
+    _ = gameboy.step();
     try std.testing.expectEqual(@as(u8, 1), gameboy.bus.read(0xFF04));
 }
 
@@ -180,13 +187,13 @@ test "step : le HDMA général bloque le CPU, le reste de la machine tourne" {
     var buf: [32 * 1024]u8 = undefined;
     // 0x0100 : LD A,0x00 ; LDH (0x55),A (copie d'un bloc) ; NOP.
     var gameboy = GameBoy.initModel(try testRom(&buf, &.{ 0x3E, 0x00, 0xE0, 0x55, 0x00 }), .cgb);
-    _ = try gameboy.step();
-    try std.testing.expectEqual(@as(u8, 3), try gameboy.step());
+    _ = gameboy.step();
+    try std.testing.expectEqual(@as(u8, 3), gameboy.step());
     const counter = gameboy.bus.timer.counter;
-    for (0..8) |_| try std.testing.expectEqual(@as(u8, 1), try gameboy.step());
+    for (0..8) |_| try std.testing.expectEqual(@as(u8, 1), gameboy.step());
     try std.testing.expectEqual(@as(u16, 0x0104), gameboy.cpu.pc);
     try std.testing.expectEqual(counter +% 8 * 4, gameboy.bus.timer.counter);
-    _ = try gameboy.step();
+    _ = gameboy.step();
     try std.testing.expectEqual(@as(u16, 0x0105), gameboy.cpu.pc);
 }
 
@@ -202,7 +209,7 @@ test "step : le débordement de TIMA réveille HALT et déclenche l'interruption
     var steps: u32 = 0;
     while (gameboy.cpu.pc != 0x0050) : (steps += 1) {
         if (steps == 100) return error.TestUnexpectedResult;
-        _ = try gameboy.step();
+        _ = gameboy.step();
     }
     try std.testing.expect(!gameboy.cpu.ime);
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.if_ & Interrupt.timer.mask());
@@ -215,12 +222,12 @@ test "joypad : une touche réveille HALT et l'interruption saute en 0x0060" {
     gameboy.bus.write(0xFFFF, Interrupt.joypad.mask());
     gameboy.bus.write(0xFF00, 0x10); // boutons sélectionnés
 
-    for (0..2) |_| _ = try gameboy.step(); // EI, HALT
-    for (0..10) |_| _ = try gameboy.step();
+    for (0..2) |_| _ = gameboy.step(); // EI, HALT
+    for (0..10) |_| _ = gameboy.step();
     try std.testing.expect(gameboy.cpu.halted);
 
     gameboy.bus.setButton(.b, true);
-    _ = try gameboy.step();
+    _ = gameboy.step();
     try std.testing.expect(!gameboy.cpu.halted);
     try std.testing.expectEqual(@as(u16, 0x0060), gameboy.cpu.pc);
 }
@@ -230,18 +237,18 @@ test "joypad : STOP dort jusqu'à l'appui d'une touche, même avec IE = 0" {
     // STOP 00 ; INC A.
     var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x10, 0x00, 0x3C }));
     gameboy.bus.write(0xFF00, 0x20); // croix sélectionnée
-    for (0..20) |_| _ = try gameboy.step(); // DIV avance pendant ce temps
+    for (0..20) |_| _ = gameboy.step(); // DIV avance pendant ce temps
     try std.testing.expect(gameboy.cpu.stopped);
     try std.testing.expectEqual(@as(u16, 0x0102), gameboy.cpu.pc);
 
     // Une touche d'un groupe non sélectionné ne réveille pas STOP.
     gameboy.bus.setButton(.a, true);
-    _ = try gameboy.step();
+    _ = gameboy.step();
     try std.testing.expect(gameboy.cpu.stopped);
 
     gameboy.bus.setButton(.up, true);
     const a = gameboy.cpu.a;
-    _ = try gameboy.step(); // réveil puis INC A
+    _ = gameboy.step(); // réveil puis INC A
     try std.testing.expect(!gameboy.cpu.stopped);
     try std.testing.expectEqual(a +% 1, gameboy.cpu.a);
 }
@@ -250,7 +257,7 @@ test "STOP remet DIV à 0" {
     var buf: [32 * 1024]u8 = undefined;
     var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x10, 0x00 }));
     gameboy.bus.timer.counter = 0x1234;
-    _ = try gameboy.step();
+    _ = gameboy.step();
     try std.testing.expect(gameboy.cpu.stopped);
     try std.testing.expectEqual(@as(u8, 0), gameboy.bus.read(0xFF04));
 }
@@ -271,11 +278,11 @@ test "save state : recharger puis rejouer redonne exactement le même état" {
     const cart = try testRom(&buf, &.{ 0x21, 0x00, 0xC0, 0x3C, 0x22, 0x18, 0xFC });
     var gameboy = GameBoy.init(cart);
     gameboy.bus.write(0xFF07, 0x05); // timer actif
-    for (0..5000) |_| _ = try gameboy.step();
+    for (0..5000) |_| _ = gameboy.step();
 
     const saved = try saveToSlice(&gameboy);
     defer allocator.free(saved);
-    for (0..20000) |_| _ = try gameboy.step();
+    for (0..20000) |_| _ = gameboy.step();
     const after_run = try saveToSlice(&gameboy);
     defer allocator.free(after_run);
 
@@ -284,7 +291,7 @@ test "save state : recharger puis rejouer redonne exactement le même état" {
     defer allocator.free(reloaded);
     try std.testing.expectEqualSlices(u8, saved, reloaded);
 
-    for (0..20000) |_| _ = try gameboy.step();
+    for (0..20000) |_| _ = gameboy.step();
     const replayed = try saveToSlice(&gameboy);
     defer allocator.free(replayed);
     try std.testing.expectEqualSlices(u8, after_run, replayed);
@@ -321,7 +328,7 @@ test "save state : fichier refusé, machine intacte" {
     var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x3C, 0x18, 0xFD })); // INC A en boucle
     const saved = try saveToSlice(&gameboy);
     defer allocator.free(saved);
-    for (0..100) |_| _ = try gameboy.step();
+    for (0..100) |_| _ = gameboy.step();
     const before = try saveToSlice(&gameboy);
     defer allocator.free(before);
 
@@ -366,12 +373,12 @@ test "save state GBC : vitesse, HDMA, banques, palettes et OPRI rechargés" {
     b.write(0xFF53, 0x08);
     b.write(0xFF54, 0x00);
     b.write(0xFF55, 0x85); // H-Blank, 6 blocs
-    for (0..200) |_| _ = try gameboy.step();
+    for (0..200) |_| _ = gameboy.step();
     try std.testing.expect(b.hdma.active); // encore des blocs à copier
 
     const saved = try saveToSlice(&gameboy);
     defer allocator.free(saved);
-    for (0..20000) |_| _ = try gameboy.step();
+    for (0..20000) |_| _ = gameboy.step();
     const after_run = try saveToSlice(&gameboy);
     defer allocator.free(after_run);
     try std.testing.expect(!b.hdma.active);
@@ -385,7 +392,7 @@ test "save state GBC : vitesse, HDMA, banques, palettes et OPRI rechargés" {
     try std.testing.expectEqual(@as(u8, 0xC1), b.read(0xFF68)); // auto-incrément, index 1
 
     // La suite est identique, copie HDMA comprise.
-    for (0..20000) |_| _ = try gameboy.step();
+    for (0..20000) |_| _ = gameboy.step();
     const replayed = try saveToSlice(&gameboy);
     defer allocator.free(replayed);
     try std.testing.expectEqualSlices(u8, after_run, replayed);
@@ -411,20 +418,20 @@ test "save state : la version 3 se charge encore, en DMG seulement" {
     var buf: [32 * 1024]u8 = undefined;
     const cart = try testRom(&buf, &.{ 0x3C, 0x18, 0xFD }); // INC A en boucle
     var gameboy = GameBoy.init(cart);
-    for (0..100) |_| _ = try gameboy.step();
+    for (0..100) |_| _ = gameboy.step();
     const saved = try saveToSlice(&gameboy);
     defer allocator.free(saved);
 
     // Le même état en version 3 : sans l'octet du modèle (après le CRC,
-    // en 10) ni la partie GBC de la fin.
+    // en 10) ni la partie GBC de la fin, ni le blocage du CPU (v6).
     const header = 4 + 2 + 4;
-    const cgb_tail = 2 + 1 + 1 + 1 + (2 + 2 + 1 + 1) + 2 + 1;
+    const cgb_tail = 2 + 1 + 1 + 1 + (2 + 2 + 1 + 1) + 2 + 1 + 1; // + locked (v6)
     const v3 = try std.mem.concat(allocator, u8, &.{ saved[0..header], saved[header + 1 .. saved.len - cgb_tail] });
     defer allocator.free(v3);
     std.mem.writeInt(u16, v3[4..6], 3, .little);
 
     const a = gameboy.cpu.a;
-    for (0..100) |_| _ = try gameboy.step();
+    for (0..100) |_| _ = gameboy.step();
     try gameboy.loadState(allocator, v3);
     try std.testing.expectEqual(a, gameboy.cpu.a);
     const reloaded = try saveToSlice(&gameboy);
@@ -443,10 +450,11 @@ test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
     const saved = try saveToSlice(&mono);
     defer allocator.free(saved);
     // Fin du fichier : pause (2), double_speed, speed_switch_armed,
-    // apu_half_cycle, hdma (src 2, dst 2, length, active), dma_stall (2), opri.
+    // apu_half_cycle, hdma (src 2, dst 2, length, active), dma_stall (2), opri,
+    // puis locked.
     const bad = try allocator.dupe(u8, saved);
     defer allocator.free(bad);
-    bad[bad.len - 12] = 1; // double_speed
+    bad[bad.len - 13] = 1; // double_speed
     try std.testing.expectError(error.InvalidState, mono.loadState(allocator, bad));
 
     var color = GameBoy.initModel(cart, .cgb);
@@ -454,7 +462,7 @@ test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
     defer allocator.free(color_state);
     const bad_dst = try allocator.dupe(u8, color_state);
     defer allocator.free(bad_dst);
-    std.mem.writeInt(u16, bad_dst[bad_dst.len - 7 ..][0..2], 0xA000, .little); // hdma.dst
+    std.mem.writeInt(u16, bad_dst[bad_dst.len - 8 ..][0..2], 0xA000, .little); // hdma.dst
     try std.testing.expectError(error.InvalidState, color.loadState(allocator, bad_dst));
 }
 
@@ -493,7 +501,7 @@ test "save state : l'horloge de la cartouche est sauvée, la version 4 la garde"
     const clock = &gameboy.bus.cart.mbc3.rtc;
     clock.live = .{ .seconds = 7, .minutes = 8, .hours = 9, .days = 300 };
     clock.subsecond = 1234;
-    for (0..100) |_| _ = try gameboy.step();
+    for (0..100) |_| _ = gameboy.step();
     const live = clock.live;
     const subsecond = clock.subsecond;
     const saved = try saveToSlice(&gameboy);
@@ -509,14 +517,65 @@ test "save state : l'horloge de la cartouche est sauvée, la version 4 la garde"
     // Deux fois les registres (secondes, minutes, heures, jours sur 2
     // octets, halt, retenue), latch_last, subsecond.
     const rtc_size = 2 * 7 + 1 + 4;
-    const v4 = try allocator.dupe(u8, saved[0 .. saved.len - rtc_size]);
+    const locked_size = 1; // version 6
+    const v4 = try allocator.dupe(u8, saved[0 .. saved.len - rtc_size - locked_size]);
     defer allocator.free(v4);
     std.mem.writeInt(u16, v4[4..6], 4, .little);
     clock.live = .{ .hours = 20 };
     try gameboy.loadState(allocator, v4);
     try std.testing.expectEqual(cartridge.rtc.Registers{ .hours = 20 }, clock.live);
     // La version 5 tronquée de la même façon est refusée.
-    try std.testing.expectError(error.EndOfStream, gameboy.loadState(allocator, saved[0 .. saved.len - rtc_size]));
+    try std.testing.expectError(error.EndOfStream, gameboy.loadState(allocator, saved[0 .. saved.len - rtc_size - locked_size]));
+}
+
+test "opcode illégal : le CPU se bloque, le reste de la machine tourne" {
+    var buf: [32 * 1024]u8 = undefined;
+    // EI ; 0xD3 (n'existe pas) ; INC A, jamais exécuté.
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0xFB, 0xD3, 0x3C }));
+    gameboy.bus.write(0xFFFF, Interrupt.timer.mask());
+    gameboy.bus.write(0xFF07, 0x05); // timer actif
+    _ = gameboy.step(); // EI
+    try std.testing.expectEqual(@as(u8, 1), gameboy.step()); // 0xD3
+    try std.testing.expect(gameboy.cpu.locked);
+
+    const a = gameboy.cpu.a;
+    const pc = gameboy.cpu.pc;
+    const div = gameboy.bus.read(0xFF04);
+    for (0..1000) |_| try std.testing.expectEqual(@as(u8, 1), gameboy.step());
+    // Ni INC A ni l'interruption du timer : le CPU ne bouge plus...
+    try std.testing.expectEqual(a, gameboy.cpu.a);
+    try std.testing.expectEqual(pc, gameboy.cpu.pc);
+    try std.testing.expect(gameboy.cpu.locked);
+    // ... mais le timer avance.
+    try std.testing.expect(gameboy.bus.read(0xFF04) != div);
+}
+
+test "save state : le blocage du CPU est sauvé, la version 5 ne l'a pas" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    var gameboy = GameBoy.init(try testRom(&buf, &.{0xDD})); // opcode illégal
+    _ = gameboy.step();
+    try std.testing.expect(gameboy.cpu.locked);
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+
+    gameboy.cpu.locked = false;
+    try gameboy.loadState(allocator, saved);
+    try std.testing.expect(gameboy.cpu.locked);
+
+    // Le même état en version 5 : sans l'octet de la fin. Le CPU repart
+    // débloqué, même s'il l'était au moment du chargement.
+    const v5 = try allocator.dupe(u8, saved[0 .. saved.len - 1]);
+    defer allocator.free(v5);
+    std.mem.writeInt(u16, v5[4..6], 5, .little);
+    try gameboy.loadState(allocator, v5);
+    try std.testing.expect(!gameboy.cpu.locked);
+
+    // Un bool impossible est refusé.
+    const bad = try allocator.dupe(u8, saved);
+    defer allocator.free(bad);
+    bad[bad.len - 1] = 2;
+    try std.testing.expectError(error.InvalidState, gameboy.loadState(allocator, bad));
 }
 
 test {

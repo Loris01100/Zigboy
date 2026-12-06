@@ -55,10 +55,11 @@ fn runMooneye(path: []const u8) !void {
             const regs = [_]u8{ cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l };
             break if (std.mem.eql(u8, &regs, &.{ 3, 5, 8, 13, 21, 34 })) .passed else .failed;
         }
-        cycles += gameboy.step() catch |err| {
-            std.debug.print("PC={X:0>4} : {s}\n", .{ cpu.pc, @errorName(err) });
+        cycles += gameboy.step();
+        if (cpu.locked) {
+            std.debug.print("PC={X:0>4} : CPU bloqué par un opcode illégal\n", .{cpu.pc});
             break .cpu_error;
-        };
+        }
     } else .timeout;
 
     if (outcome == .passed) return;

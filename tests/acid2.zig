@@ -101,10 +101,11 @@ fn run(case: Case) !void {
         // en HALT ou s'il prend une interruption.
         const dispatch = cpu.ime and bus.ie & bus.if_ & 0x1F != 0;
         if (!cpu.halted and !dispatch and bus.read(cpu.pc) == 0x40) break true;
-        cycles += gameboy.step() catch |err| {
-            std.debug.print("PC={X:0>4} opcode {X:0>2} : {s}\n", .{ cpu.pc, bus.read(cpu.pc), @errorName(err) });
-            return err;
-        };
+        cycles += gameboy.step();
+        if (cpu.locked) {
+            std.debug.print("PC={X:0>4} : CPU bloqué par un opcode illégal\n", .{cpu.pc});
+            return error.CpuLocked;
+        }
     } else false;
 
     var diff: usize = 0;

@@ -21,11 +21,6 @@ const std = @import("std");
 const state = @import("state.zig");
 const Model = @import("model.zig").Model;
 
-pub const Error = error{
-    /// Opcode pas encore implémenté.
-    UnimplementedOpcode,
-};
-
 /// Registre F. Les 4 bits bas valent toujours 0.
 pub const Flags = packed struct(u8) {
     _unused: u4 = 0,
@@ -62,6 +57,12 @@ pub const Cpu = struct {
     /// (voir STOP). Sauvegardé à part, à la fin du fichier (version 4,
     /// voir `GameBoy.saveState`).
     speed_switch_pause: u16 = 0,
+    /// Opcode illégal (D3 DB DD E3 E4 EB EC ED F4 FC FD) exécuté : comme
+    /// la vraie console, le CPU se fige pour de bon. Aucune interruption
+    /// ne le réveille ; le reste de la machine (écran, son) continue de
+    /// tourner. Sauvegardé à part, à la fin du fichier (version 6, voir
+    /// `GameBoy.saveState`).
+    locked: bool = false,
 
     /// Durée totale d'un changement de vitesse, STOP compris : le CPU
     /// attend que l'horloge se stabilise (environ 2050 M-cycles d'après
@@ -109,7 +110,7 @@ pub const Cpu = struct {
 
     // --- Sauvegarde d'état (voir state.zig) ----------------------------
 
-    const not_saved: []const []const u8 = &.{"speed_switch_pause"};
+    const not_saved: []const []const u8 = &.{ "speed_switch_pause", "locked" };
 
     /// Tous les registres et drapeaux d'état, dans l'ordre des champs.
     pub fn serialize(self: *const Cpu, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -163,9 +164,10 @@ pub const Cpu = struct {
 
     /// Exécute une instruction (ou prend en charge une interruption) et
     /// renvoie son nombre de M-cycles.
-    /// En STOP, ou en HALT sans interruption en attente, le CPU est à
-    /// l'arrêt : 1 M-cycle sans rien exécuter.
-    pub fn step(self: *Cpu, bus: anytype) Error!u8 {
+    /// En STOP, en HALT sans interruption en attente, ou bloqué par un
+    /// opcode illégal, le CPU est à l'arrêt : 1 M-cycle sans rien exécuter.
+    pub fn step(self: *Cpu, bus: anytype) u8 {
+        if (self.locked) return 1;
         if (self.speed_switch_pause > 0) {
             self.speed_switch_pause -= 1;
             return 1;
@@ -275,7 +277,7 @@ pub const Cpu = struct {
         return @as(u16, hi) << 8 | lo;
     }
 
-    fn execute(self: *Cpu, bus: anytype, comptime op: u8) Error!u8 {
+    fn execute(self: *Cpu, bus: anytype, comptime op: u8) u8 {
         const x: u2 = @truncate(op >> 6);
         const y: u3 = @truncate(op >> 3);
         const z: u3 = @truncate(op);
@@ -613,7 +615,10 @@ pub const Cpu = struct {
             };
         }
 
-        return error.UnimplementedOpcode;
+        // Restent les 11 opcodes qui n'existent pas sur le SM83 : le
+        // CPU se bloque (voir `locked`). PC reste après l'opcode.
+        self.locked = true;
+        return 1;
     }
 
     /// Opcodes préfixés CB, décodés avec les mêmes champs x, y, z :
@@ -842,7 +847,7 @@ test "NOP : 1 M-cycle, PC avance, rien d'autre ne change" {
     var cpu, var bus = try setup(&buf, &.{0x00});
     const avant = cpu;
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC001), cpu.pc);
     cpu.pc = avant.pc;
     try expectEqual(avant, cpu);
@@ -854,9 +859,9 @@ test "LD B,C et LD A,L : 1 M-cycle" {
     cpu.c = 0x42;
     cpu.l = 0x99;
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(@as(u8, 0x42), cpu.b);
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(@as(u8, 0x99), cpu.a);
 }
 
@@ -864,9 +869,9 @@ test "LD r,n : 2 M-cycles, lit l'octet immédiat" {
     var buf: [32 * 1024]u8 = undefined;
     var cpu, var bus = try setup(&buf, &.{ 0x06, 0x12, 0x3E, 0xAB });
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x12), cpu.b);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0xAB), cpu.a);
     try expectEqual(@as(u16, 0xC004), cpu.pc);
 }
@@ -878,10 +883,10 @@ test "LD (HL),r : 2 M-cycles, écrit à l'adresse HL" {
     cpu.l = 0x00;
     cpu.a = 0x5A;
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x5A), bus.read(0xC100));
     // LD (HL),H : écrit l'octet haut de l'adresse elle-même.
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0xC1), bus.read(0xC100));
 }
 
@@ -891,9 +896,9 @@ test "LD r,(HL) : 2 M-cycles ; LD (HL),n : 3 M-cycles" {
     cpu.h = 0xC2;
     cpu.l = 0x34;
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u8, 0x77), bus.read(0xC234));
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x77), cpu.c);
 }
 
@@ -902,10 +907,10 @@ test "HALT (0x76, pas un LD) : le CPU s'arrête, PC ne bouge plus" {
     var cpu, var bus = try setup(&buf, &.{ 0x76, 0x04 });
     cpu.b = 0x00;
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(true, cpu.halted);
     try expectEqual(@as(u16, 0xC001), cpu.pc);
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // rien n'est exécuté
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // rien n'est exécuté
     try expectEqual(@as(u16, 0xC001), cpu.pc);
     try expectEqual(@as(u8, 0x00), cpu.b);
 }
@@ -916,13 +921,13 @@ test "HALT avec IME = 0 : réveil dès que IE & IF != 0, sans appeler le vecteur
     cpu.b = 0x00;
     bus.ie = 0x04;
 
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(true, cpu.halted);
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // rien en attente
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // rien en attente
     try expectEqual(true, cpu.halted);
 
     bus.requestInterrupt(.timer);
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // INC B, tout de suite
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // INC B, tout de suite
     try expectEqual(false, cpu.halted);
     try expectEqual(@as(u8, 0x01), cpu.b);
     try expectEqual(@as(u16, 0xC002), cpu.pc);
@@ -936,10 +941,10 @@ test "HALT avec IME = 1 : réveil puis prise de l'interruption (5 + 1 M-cycles)"
     cpu.sp = 0xDFFE;
     bus.ie = 0x04;
 
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(true, cpu.halted);
     bus.requestInterrupt(.timer);
-    try expectEqual(@as(u8, 6), try cpu.step(&bus));
+    try expectEqual(@as(u8, 6), cpu.step(&bus));
     try expectEqual(false, cpu.halted);
     try expectEqual(@as(u16, 0x0050), cpu.pc);
     // Adresse de retour : l'instruction qui suit HALT.
@@ -955,12 +960,12 @@ test "HALT bug : IME = 0 et interruption en attente, l'octet suivant est lu deux
     bus.ie = 0x04;
     bus.requestInterrupt(.timer);
 
-    _ = try cpu.step(&bus); // HALT : ne s'arrête pas
+    _ = cpu.step(&bus); // HALT : ne s'arrête pas
     try expectEqual(false, cpu.halted);
     try expectEqual(@as(u16, 0xC001), cpu.pc);
-    _ = try cpu.step(&bus); // INC B, mais PC n'avance pas
+    _ = cpu.step(&bus); // INC B, mais PC n'avance pas
     try expectEqual(@as(u16, 0xC001), cpu.pc);
-    _ = try cpu.step(&bus); // INC B à nouveau, normalement cette fois
+    _ = cpu.step(&bus); // INC B à nouveau, normalement cette fois
     try expectEqual(@as(u16, 0xC002), cpu.pc);
     try expectEqual(@as(u8, 0x02), cpu.b);
 }
@@ -973,9 +978,9 @@ test "LD (BC),A / LD A,(DE) : 2 M-cycles" {
     cpu.a = 0x5A;
     bus.write(0xC200, 0x77);
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x5A), bus.read(0xC100));
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x77), cpu.a);
 }
 
@@ -985,12 +990,12 @@ test "LD (HL+),A / LD A,(HL-) : HL bouge après l'accès" {
     cpu.setHl(0xC1FF);
     cpu.a = 0x11;
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // LD (HL+),A
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // LD (HL+),A
     try expectEqual(@as(u8, 0x11), bus.read(0xC1FF));
     try expectEqual(@as(u16, 0xC200), cpu.hl());
 
     bus.write(0xC200, 0x22);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // LD A,(HL-)
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // LD A,(HL-)
     try expectEqual(@as(u8, 0x22), cpu.a);
     try expectEqual(@as(u16, 0xC1FF), cpu.hl());
 }
@@ -1008,17 +1013,17 @@ test "LDH, LD (C) et LD (nn) : adresses 0xFF00 + n, 0xFF00 + C et nn" {
     cpu.c = 0x81;
     bus.write(0xFF81, 0x99);
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u8, 0x42), bus.read(0xFF80));
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u8, 0x99), cpu.a);
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u8, 0x99), bus.read(0xC100));
     cpu.a = 0;
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u8, 0x99), cpu.a);
     cpu.a = 0;
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u8, 0x99), cpu.a);
 }
 
@@ -1031,13 +1036,13 @@ test "LD rr,nn : 3 M-cycles, little-endian" {
         0x31, 0xF0, 0xDF, // LD SP,0xDFF0
     });
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0x1234), cpu.bc());
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0x5678), cpu.de());
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0x9ABC), cpu.hl());
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0xDFF0), cpu.sp);
     try expectEqual(@as(u16, 0xC00C), cpu.pc);
 }
@@ -1047,7 +1052,7 @@ test "LD (nn),SP : 5 M-cycles, octet bas en premier" {
     var cpu, var bus = try setup(&buf, &.{ 0x08, 0x00, 0xC1 });
     cpu.sp = 0xBEEF;
 
-    try expectEqual(@as(u8, 5), try cpu.step(&bus));
+    try expectEqual(@as(u8, 5), cpu.step(&bus));
     try expectEqual(@as(u8, 0xEF), bus.read(0xC100));
     try expectEqual(@as(u8, 0xBE), bus.read(0xC101));
 }
@@ -1057,7 +1062,7 @@ test "LD SP,HL : 2 M-cycles" {
     var cpu, var bus = try setup(&buf, &.{0xF9});
     cpu.setHl(0xD000);
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus));
+    try expectEqual(@as(u8, 2), cpu.step(&bus));
     try expectEqual(@as(u16, 0xD000), cpu.sp);
 }
 
@@ -1067,7 +1072,7 @@ test "PUSH BC : 4 M-cycles, SP -= 2, octet haut à SP+1" {
     cpu.sp = 0xD000;
     cpu.setBc(0x1234);
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u16, 0xCFFE), cpu.sp);
     try expectEqual(@as(u8, 0x12), bus.read(0xCFFF));
     try expectEqual(@as(u8, 0x34), bus.read(0xCFFE));
@@ -1079,8 +1084,8 @@ test "PUSH DE puis POP HL : 3 M-cycles, copie DE dans HL" {
     cpu.sp = 0xD000;
     cpu.setDe(0xCAFE);
 
-    _ = try cpu.step(&bus);
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    _ = cpu.step(&bus);
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0xCAFE), cpu.hl());
     try expectEqual(@as(u16, 0xD000), cpu.sp);
 }
@@ -1091,18 +1096,18 @@ test "POP AF : les 4 bits bas de F restent à 0" {
     cpu.sp = 0xD000;
     cpu.setBc(0x12FF);
 
-    _ = try cpu.step(&bus); // PUSH BC
-    _ = try cpu.step(&bus); // POP AF
+    _ = cpu.step(&bus); // PUSH BC
+    _ = cpu.step(&bus); // POP AF
     try expectEqual(@as(u16, 0x12F0), cpu.af());
     try expectEqual(true, cpu.f.z and cpu.f.n and cpu.f.h and cpu.f.c);
 
-    _ = try cpu.step(&bus); // PUSH AF
+    _ = cpu.step(&bus); // PUSH AF
     try expectEqual(@as(u8, 0xF0), bus.read(0xCFFE));
 }
 
 /// Exécute une instruction et vérifie A, F (z n h c) et le nombre de M-cycles.
 fn expectAlu(cpu: *Cpu, bus: *Bus, cycles: u8, a: u8, f: u8) !void {
-    try expectEqual(cycles, try cpu.step(bus));
+    try expectEqual(cycles, cpu.step(bus));
     try expectEqual(a, cpu.a);
     try expectEqual(f, @as(u8, @bitCast(cpu.f)));
 }
@@ -1190,10 +1195,10 @@ test "INC / DEC r : C inchangé" {
     cpu.f = .{ .c = true };
 
     cpu.b = 0xFF;
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // INC B
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // INC B
     try expectEqual(@as(u8, 0x00), cpu.b);
     try expectEqual(@as(u8, 0xB0), @as(u8, @bitCast(cpu.f))); // Z H C
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // DEC B
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // DEC B
     try expectEqual(@as(u8, 0xFF), cpu.b);
     try expectEqual(@as(u8, 0x70), @as(u8, @bitCast(cpu.f))); // N H C
 
@@ -1209,13 +1214,13 @@ test "INC (HL) / DEC (HL) : 3 M-cycles" {
     cpu.setHl(0xC100);
     bus.write(0xC100, 0x0F);
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u8, 0x10), bus.read(0xC100));
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u8, 0x0F), bus.read(0xC100));
     try expectEqual(true, cpu.f.h and cpu.f.n);
     bus.write(0xC100, 0x01);
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(true, cpu.f.z);
 }
 
@@ -1226,24 +1231,24 @@ test "ADD HL,rr : 2 M-cycles, Z inchangé, H au bit 11, C au bit 15" {
 
     cpu.setHl(0x0FFF);
     cpu.setBc(0x0001);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // ADD HL,BC
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // ADD HL,BC
     try expectEqual(@as(u16, 0x1000), cpu.hl());
     try expectEqual(@as(u8, 0xA0), @as(u8, @bitCast(cpu.f))); // Z (inchangé) H
 
     cpu.setHl(0x8000);
     cpu.setDe(0x8000);
-    _ = try cpu.step(&bus); // ADD HL,DE
+    _ = cpu.step(&bus); // ADD HL,DE
     try expectEqual(@as(u16, 0x0000), cpu.hl());
     try expectEqual(@as(u8, 0x90), @as(u8, @bitCast(cpu.f))); // Z (inchangé) C, pas de Z recalculé
 
     cpu.f = .{};
     cpu.setHl(0x1234);
-    _ = try cpu.step(&bus); // ADD HL,HL
+    _ = cpu.step(&bus); // ADD HL,HL
     try expectEqual(@as(u16, 0x2468), cpu.hl());
     try expectEqual(@as(u8, 0x00), @as(u8, @bitCast(cpu.f)));
 
     cpu.sp = 0xF000;
-    _ = try cpu.step(&bus); // ADD HL,SP
+    _ = cpu.step(&bus); // ADD HL,SP
     try expectEqual(@as(u16, 0x1468), cpu.hl());
     try expectEqual(@as(u8, 0x10), @as(u8, @bitCast(cpu.f))); // C
 }
@@ -1255,16 +1260,16 @@ test "INC rr / DEC rr : 2 M-cycles, débordement, flags intacts" {
     const f = cpu.f;
 
     cpu.setBc(0xFFFF);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // INC BC
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // INC BC
     try expectEqual(@as(u16, 0x0000), cpu.bc());
     cpu.setDe(0x0000);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // DEC DE
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // DEC DE
     try expectEqual(@as(u16, 0xFFFF), cpu.de());
     cpu.setHl(0x00FF);
-    _ = try cpu.step(&bus); // INC HL
+    _ = cpu.step(&bus); // INC HL
     try expectEqual(@as(u16, 0x0100), cpu.hl());
     cpu.sp = 0xD000;
-    _ = try cpu.step(&bus); // DEC SP
+    _ = cpu.step(&bus); // DEC SP
     try expectEqual(@as(u16, 0xCFFF), cpu.sp);
     try expectEqual(f, cpu.f);
 }
@@ -1275,17 +1280,17 @@ test "ADD SP,e : 4 M-cycles, e signé, H et C sur l'octet bas" {
     cpu.f = .{ .z = true, .n = true };
 
     cpu.sp = 0xD00F;
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // +1
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // +1
     try expectEqual(@as(u16, 0xD010), cpu.sp);
     try expectEqual(@as(u8, 0x20), @as(u8, @bitCast(cpu.f))); // H, Z et N à 0
 
     // -1 : 0x10 + 0xFF en non signé → C, pas de H
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0xD00F), cpu.sp);
     try expectEqual(@as(u8, 0x10), @as(u8, @bitCast(cpu.f)));
 
     // -128 : 0x0F + 0x80 → ni H ni C
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0xCF8F), cpu.sp);
     try expectEqual(@as(u8, 0x00), @as(u8, @bitCast(cpu.f)));
 }
@@ -1296,7 +1301,7 @@ test "LD HL,SP+e : 3 M-cycles, SP inchangé" {
     cpu.sp = 0xFFFF;
     cpu.f = .{ .z = true };
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus)); // SP - 2
+    try expectEqual(@as(u8, 3), cpu.step(&bus)); // SP - 2
     try expectEqual(@as(u16, 0xFFFD), cpu.hl());
     try expectEqual(@as(u16, 0xFFFF), cpu.sp);
     try expectEqual(@as(u8, 0x30), @as(u8, @bitCast(cpu.f))); // 0xFF + 0xFE : H C
@@ -1308,9 +1313,9 @@ test "JP nn : 4 M-cycles ; JP HL : 1 M-cycle" {
     bus.write(0xC100, 0xE9); // JP HL
     cpu.setHl(0xC200);
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC100), cpu.pc);
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC200), cpu.pc);
 }
 
@@ -1322,9 +1327,9 @@ test "JP cc,nn : 4 M-cycles si pris, 3 sinon" {
     });
     cpu.f = .{ .z = true };
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC003), cpu.pc);
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC100), cpu.pc);
 }
 
@@ -1332,9 +1337,9 @@ test "JR e : déplacement signé depuis la fin de l'instruction" {
     var buf: [32 * 1024]u8 = undefined;
     var cpu, var bus = try setup(&buf, &.{ 0x18, 0x02, 0x00, 0x00, 0x18, 0xFA });
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus)); // +2 depuis 0xC002
+    try expectEqual(@as(u8, 3), cpu.step(&bus)); // +2 depuis 0xC002
     try expectEqual(@as(u16, 0xC004), cpu.pc);
-    _ = try cpu.step(&bus); // -6 depuis 0xC006
+    _ = cpu.step(&bus); // -6 depuis 0xC006
     try expectEqual(@as(u16, 0xC000), cpu.pc);
 }
 
@@ -1343,10 +1348,10 @@ test "JR cc,e : 3 M-cycles si pris, 2 sinon" {
     var cpu, var bus = try setup(&buf, &.{ 0x38, 0x10, 0x30, 0x10 });
     cpu.f = .{ .c = true };
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus)); // JR C : pris
+    try expectEqual(@as(u8, 3), cpu.step(&bus)); // JR C : pris
     try expectEqual(@as(u16, 0xC012), cpu.pc);
     cpu.pc = 0xC002;
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // JR NC : non pris
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // JR NC : non pris
     try expectEqual(@as(u16, 0xC004), cpu.pc);
 }
 
@@ -1356,14 +1361,14 @@ test "CALL nn puis RET : 6 et 4 M-cycles" {
     bus.write(0xC100, 0xC9); // RET
     cpu.sp = 0xD000;
 
-    try expectEqual(@as(u8, 6), try cpu.step(&bus));
+    try expectEqual(@as(u8, 6), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC100), cpu.pc);
     try expectEqual(@as(u16, 0xCFFE), cpu.sp);
     // Adresse de retour 0xC003 : octet haut à SP+1.
     try expectEqual(@as(u8, 0xC0), bus.read(0xCFFF));
     try expectEqual(@as(u8, 0x03), bus.read(0xCFFE));
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC003), cpu.pc);
     try expectEqual(@as(u16, 0xD000), cpu.sp);
 }
@@ -1377,10 +1382,10 @@ test "CALL cc,nn : 6 M-cycles si pris, 3 sinon et rien empilé" {
     cpu.sp = 0xD000;
     cpu.f = .{ .z = true };
 
-    try expectEqual(@as(u8, 3), try cpu.step(&bus));
+    try expectEqual(@as(u8, 3), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC003), cpu.pc);
     try expectEqual(@as(u16, 0xD000), cpu.sp);
-    try expectEqual(@as(u8, 6), try cpu.step(&bus));
+    try expectEqual(@as(u8, 6), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC100), cpu.pc);
     try expectEqual(@as(u16, 0xCFFE), cpu.sp);
 }
@@ -1394,12 +1399,12 @@ test "RET cc : 5 M-cycles si pris, 2 sinon" {
     bus.write(0xCFFF, 0xC1);
     cpu.f = .{ .c = true };
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // RET NC : non pris
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // RET NC : non pris
     try expectEqual(@as(u16, 0xC001), cpu.pc);
     try expectEqual(@as(u16, 0xCFFE), cpu.sp);
 
     cpu.pc = 0xC100;
-    try expectEqual(@as(u8, 5), try cpu.step(&bus)); // RET C : pris
+    try expectEqual(@as(u8, 5), cpu.step(&bus)); // RET C : pris
     try expectEqual(@as(u16, 0xC100), cpu.pc);
     try expectEqual(@as(u16, 0xD000), cpu.sp);
 }
@@ -1411,7 +1416,7 @@ test "RETI : comme RET, et IME passe à 1" {
     bus.write(0xCFFE, 0x00);
     bus.write(0xCFFF, 0xC1);
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus));
+    try expectEqual(@as(u8, 4), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC100), cpu.pc);
     try expectEqual(@as(u16, 0xD000), cpu.sp);
     try expectEqual(true, cpu.ime);
@@ -1422,13 +1427,13 @@ test "RST : 4 M-cycles, saut à y * 8, adresse de retour empilée" {
     var cpu, var bus = try setup(&buf, &.{ 0xFF, 0xC7 });
     cpu.sp = 0xD000;
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // RST 38h
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // RST 38h
     try expectEqual(@as(u16, 0x0038), cpu.pc);
     try expectEqual(@as(u8, 0xC0), bus.read(0xCFFF));
     try expectEqual(@as(u8, 0x01), bus.read(0xCFFE));
 
     cpu.pc = 0xC001;
-    _ = try cpu.step(&bus); // RST 00h
+    _ = cpu.step(&bus); // RST 00h
     try expectEqual(@as(u16, 0x0000), cpu.pc);
 }
 
@@ -1462,17 +1467,17 @@ test "CB RLC / RRC / RL / RR : 2 M-cycles, Z calculé" {
     cpu.f = .{};
 
     cpu.b = 0x80;
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // RLC B
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // RLC B
     try expectEqual(@as(u8, 0x01), cpu.b);
     try expectEqual(@as(u8, 0x10), @as(u8, @bitCast(cpu.f))); // C
 
     cpu.c = 0x00;
-    _ = try cpu.step(&bus); // RRC C
+    _ = cpu.step(&bus); // RRC C
     try expectEqual(@as(u8, 0x00), cpu.c);
     try expectEqual(@as(u8, 0x80), @as(u8, @bitCast(cpu.f))); // Z (contrairement à RRCA)
 
     cpu.d = 0x80;
-    _ = try cpu.step(&bus); // RL D, C = 0
+    _ = cpu.step(&bus); // RL D, C = 0
     try expectEqual(@as(u8, 0x00), cpu.d);
     try expectEqual(@as(u8, 0x90), @as(u8, @bitCast(cpu.f))); // Z C
 
@@ -1501,9 +1506,9 @@ test "CB rotation sur (HL) : 4 M-cycles" {
     cpu.setHl(0xC100);
     bus.write(0xC100, 0x81);
 
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // RLC (HL)
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // RLC (HL)
     try expectEqual(@as(u8, 0x03), bus.read(0xC100));
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // SRL (HL)
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // SRL (HL)
     try expectEqual(@as(u8, 0x01), bus.read(0xC100));
     try expectEqual(true, cpu.f.c);
 }
@@ -1518,7 +1523,7 @@ test "CB BIT : 2 M-cycles (3 sur (HL)), C inchangé, rien écrit" {
 
     try expectAlu(&cpu, &bus, 2, 0x80, 0x30); // BIT 7,A : bit à 1 → Z = 0, H C
     try expectAlu(&cpu, &bus, 2, 0x80, 0xB0); // BIT 0,A : bit à 0 → Z H C
-    try expectEqual(@as(u8, 3), try cpu.step(&bus)); // BIT 0,(HL)
+    try expectEqual(@as(u8, 3), cpu.step(&bus)); // BIT 0,(HL)
     try expectEqual(true, cpu.f.z);
     try expectEqual(@as(u8, 0xFE), bus.read(0xC100));
 }
@@ -1533,13 +1538,13 @@ test "CB RES / SET : 2 M-cycles (4 sur (HL)), flags intacts" {
     cpu.setHl(0xC100);
     bus.write(0xC100, 0xF0);
 
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // RES 0,A
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // RES 0,A
     try expectEqual(@as(u8, 0xFE), cpu.a);
-    try expectEqual(@as(u8, 2), try cpu.step(&bus)); // SET 7,B
+    try expectEqual(@as(u8, 2), cpu.step(&bus)); // SET 7,B
     try expectEqual(@as(u8, 0x80), cpu.b);
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // RES 7,(HL)
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // RES 7,(HL)
     try expectEqual(@as(u8, 0x70), bus.read(0xC100));
-    try expectEqual(@as(u8, 4), try cpu.step(&bus)); // SET 0,(HL)
+    try expectEqual(@as(u8, 4), cpu.step(&bus)); // SET 0,(HL)
     try expectEqual(@as(u8, 0x71), bus.read(0xC100));
     try expectEqual(f, cpu.f);
 }
@@ -1552,19 +1557,19 @@ test "DAA après une addition BCD" {
     // 15 + 27 = 42 : 0x3C → 0x42 (quartet bas > 9)
     cpu.a = 0x15;
     cpu.b = 0x27;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectAlu(&cpu, &bus, 1, 0x42, 0x00);
 
     // 09 + 09 = 18 : 0x12 avec H → 0x18
     cpu.a = 0x09;
     cpu.b = 0x09;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectAlu(&cpu, &bus, 1, 0x18, 0x00);
 
     // 99 + 01 = 100 : 0x9A → 0x00, Z C
     cpu.a = 0x99;
     cpu.b = 0x01;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectAlu(&cpu, &bus, 1, 0x00, 0x90);
 }
 
@@ -1576,13 +1581,13 @@ test "DAA après une soustraction BCD : N conservé" {
     // 42 - 15 = 27 : 0x2D avec H → 0x27
     cpu.a = 0x42;
     cpu.b = 0x15;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectAlu(&cpu, &bus, 1, 0x27, 0x40); // N
 
     // 10 - 20 = -10 → 90 avec emprunt : 0xF0 avec C → 0x90
     cpu.a = 0x10;
     cpu.b = 0x20;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectAlu(&cpu, &bus, 1, 0x90, 0x50); // N C
 }
 
@@ -1602,17 +1607,17 @@ test "EI : IME à 1 seulement après l'instruction suivante ; DI immédiat" {
     var buf: [32 * 1024]u8 = undefined;
     var cpu, var bus = try setup(&buf, &.{ 0xFB, 0x00, 0x00, 0xF3, 0xFB, 0xF3, 0x00 });
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // EI
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // EI
     try expectEqual(false, cpu.ime);
-    _ = try cpu.step(&bus); // NOP : s'exécute encore avec IME = 0
+    _ = cpu.step(&bus); // NOP : s'exécute encore avec IME = 0
     try expectEqual(true, cpu.ime);
-    _ = try cpu.step(&bus); // NOP
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // DI
+    _ = cpu.step(&bus); // NOP
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // DI
     try expectEqual(false, cpu.ime);
 
-    _ = try cpu.step(&bus); // EI
-    _ = try cpu.step(&bus); // DI juste après : IME reste à 0
-    _ = try cpu.step(&bus); // NOP
+    _ = cpu.step(&bus); // EI
+    _ = cpu.step(&bus); // DI juste après : IME reste à 0
+    _ = cpu.step(&bus); // NOP
     try expectEqual(false, cpu.ime);
 }
 
@@ -1620,10 +1625,10 @@ test "STOP : 2 octets, le CPU s'arrête" {
     var buf: [32 * 1024]u8 = undefined;
     var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x04 });
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(true, cpu.stopped);
     try expectEqual(@as(u16, 0xC002), cpu.pc);
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0xC002), cpu.pc);
 }
 
@@ -1632,7 +1637,7 @@ test "STOP avec une interruption en attente : 1 octet, le CPU s'arrête" {
     var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x04 });
     bus.write(0xFFFF, 0x04);
     bus.requestInterrupt(.timer);
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(true, cpu.stopped);
     try expectEqual(@as(u16, 0xC001), cpu.pc);
 }
@@ -1642,7 +1647,7 @@ test "STOP avec une touche tenue : HALT (2 octets) ou rien (1 octet)" {
     var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00, 0x10, 0x04 });
     bus.setButton(.start, true); // les deux groupes sont sélectionnés au démarrage
 
-    _ = try cpu.step(&bus); // pas d'interruption : HALT, octet suivant sauté
+    _ = cpu.step(&bus); // pas d'interruption : HALT, octet suivant sauté
     try expectEqual(false, cpu.stopped);
     try expectEqual(true, cpu.halted);
     try expectEqual(@as(u16, 0xC002), cpu.pc);
@@ -1650,7 +1655,7 @@ test "STOP avec une touche tenue : HALT (2 octets) ou rien (1 octet)" {
     // setButton a levé IF bit 4 : avec IE, HALT se réveille, puis le
     // second STOP voit l'interruption en attente et ne fait rien.
     bus.write(0xFFFF, 0x10);
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(false, cpu.halted);
     try expectEqual(false, cpu.stopped);
     try expectEqual(@as(u16, 0xC003), cpu.pc);
@@ -1663,13 +1668,13 @@ test "STOP avec KEY1 bit 0 (GBC) : double vitesse, pause de 2050 M-cycles" {
     bus.write(0xFF4D, 1);
     bus.timer.counter = 0x1234;
 
-    var cycles: u32 = try cpu.step(&bus);
+    var cycles: u32 = cpu.step(&bus);
     try expectEqual(false, cpu.stopped);
     try expectEqual(true, bus.double_speed);
     try expectEqual(@as(u8, 0x80), bus.read(0xFF4D) & 0x81);
     try expectEqual(@as(u16, 0), bus.timer.counter); // DIV remis à 0
     try expectEqual(@as(u16, 0xC002), cpu.pc);
-    while (cpu.pc == 0xC002 and cpu.b == 0) cycles += try cpu.step(&bus);
+    while (cpu.pc == 0xC002 and cpu.b == 0) cycles += cpu.step(&bus);
     // Les 2050 M-cycles du changement, puis INC B (1 M-cycle).
     try expectEqual(@as(u32, Cpu.speed_switch_m_cycles + 1), cycles);
     try expectEqual(@as(u8, 1), cpu.b);
@@ -1679,7 +1684,7 @@ test "STOP sans demande de KEY1 (GBC) : mode STOP, vitesse inchangée" {
     var buf: [32 * 1024]u8 = undefined;
     var cpu, var bus = try setup(&buf, &.{ 0x10, 0x00 });
     bus.model = .cgb;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(true, cpu.stopped);
     try expectEqual(false, bus.double_speed);
 }
@@ -1693,7 +1698,7 @@ test "interruption : IME = 0, bit effacé de IF, PC empilé, saut au vecteur" {
     bus.requestInterrupt(.timer);
     bus.requestInterrupt(.joypad);
 
-    try expectEqual(@as(u8, 5), try cpu.step(&bus));
+    try expectEqual(@as(u8, 5), cpu.step(&bus));
     try expectEqual(false, cpu.ime);
     try expectEqual(@as(u16, 0x0050), cpu.pc); // 0x40 + 8 × 2
     try expectEqual(@as(u16, 0xDFFC), cpu.sp);
@@ -1711,7 +1716,7 @@ test "interruption : priorité au bit le plus bas, IE filtre" {
     // Tout est demandé : VBlank (bit 0) passe en premier.
     cpu.ime = true;
     bus.ie = 0x1F;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0x0040), cpu.pc);
     try expectEqual(@as(u8, 0x1E), bus.if_);
 
@@ -1719,17 +1724,17 @@ test "interruption : priorité au bit le plus bas, IE filtre" {
     cpu.ime = true;
     bus.if_ = 0x1F;
     bus.ie = 0x1C;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0x0050), cpu.pc);
     try expectEqual(@as(u8, 0x1B), bus.if_);
 
     // Restent série et joypad : la série (0x58) avant le joypad (0x60).
     cpu.ime = true;
     bus.if_ = 0x18;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0x0058), cpu.pc);
     cpu.ime = true;
-    _ = try cpu.step(&bus);
+    _ = cpu.step(&bus);
     try expectEqual(@as(u16, 0x0060), cpu.pc);
     try expectEqual(@as(u8, 0x00), bus.if_);
 }
@@ -1740,13 +1745,13 @@ test "interruption : rien si IME = 0 ou si IE & IF = 0" {
     bus.ie = 0x01;
     bus.if_ = 0x01;
 
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // IME = 0 : NOP normal
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // IME = 0 : NOP normal
     try expectEqual(@as(u16, 0xC001), cpu.pc);
     try expectEqual(@as(u8, 0x01), bus.if_);
 
     cpu.ime = true;
     bus.ie = 0x02; // seul STAT autorisé, mais seul VBlank demandé
-    try expectEqual(@as(u8, 1), try cpu.step(&bus));
+    try expectEqual(@as(u8, 1), cpu.step(&bus));
     try expectEqual(@as(u16, 0xC002), cpu.pc);
 }
 
@@ -1759,10 +1764,10 @@ test "interruption : l'instruction qui suit EI s'exécute d'abord" {
     bus.ie = 0x01;
     bus.if_ = 0x01;
 
-    _ = try cpu.step(&bus); // EI
-    try expectEqual(@as(u8, 1), try cpu.step(&bus)); // INC A, pas l'interruption
+    _ = cpu.step(&bus); // EI
+    try expectEqual(@as(u8, 1), cpu.step(&bus)); // INC A, pas l'interruption
     try expectEqual(@as(u8, 1), cpu.a);
-    try expectEqual(@as(u8, 5), try cpu.step(&bus)); // maintenant seulement
+    try expectEqual(@as(u8, 5), cpu.step(&bus)); // maintenant seulement
     try expectEqual(@as(u16, 0x0040), cpu.pc);
     try expectEqual(@as(u8, 1), cpu.a); // le 2e INC A n'a pas été exécuté
     try expectEqual(@as(u8, 0x02), bus.read(0xDFFC)); // retour vers 0xC002
