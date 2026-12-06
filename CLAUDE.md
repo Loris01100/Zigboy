@@ -41,4 +41,3 @@ Test ROMs live in `test-roms/` (git-ignored); the download commands are in the R
 ## Conventions
 
 - No commercial ROMs, `.sav` or `.state` files are committed (`roms/` and these extensions are git-ignored).
-- The README's "Structure" section is outdated (it predates `src/frontend/`); trust `build.zig`.
