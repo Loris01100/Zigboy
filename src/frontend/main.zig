@@ -78,16 +78,23 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.len < 2) {
         std.debug.print("usage : {s} <rom.gb>\n", .{args[0]});
-        return;
+        // 2 : erreur d'utilisation, comme la plupart des outils en ligne de commande.
+        std.process.exit(2);
     }
-
-    const options = loadOptions(init.io, arena);
 
     const path = args[1];
     const rom = std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(max_rom_size + 1)) catch |err| {
-        std.debug.print("impossible de lire {s} : {s}\n", .{ path, @errorName(err) });
+        switch (err) {
+            error.StreamTooLong => std.debug.print("{s} : ROM trop grosse ({d} Mio au plus)\n", .{ path, max_rom_size / (1024 * 1024) }),
+            else => std.debug.print("impossible de lire {s} : {s}\n", .{ path, @errorName(err) }),
+        }
         std.process.exit(1);
     };
+    // Deux banques de 16 Kio : la plus petite cartouche réelle.
+    if (rom.len < min_rom_size) {
+        std.debug.print("{s} : ROM trop petite ({d} octets, {d} Kio au moins)\n", .{ path, rom.len, min_rom_size / 1024 });
+        std.process.exit(1);
+    }
 
     // L'en-tête se lit quel que soit le contrôleur : on l'affiche même
     // pour une cartouche que l'émulateur ne gère pas encore.
@@ -102,6 +109,10 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("cartouche non prise en charge ({s})\n", .{@errorName(err)});
         std.process.exit(1);
     };
+    // Seulement une fois la ROM acceptée : une commande fautive ne laisse
+    // pas de zigboy.ini dans le dossier courant.
+    const options = loadOptions(init.io, arena);
+
     // Plusieurs dizaines de Kio : sur le tas plutôt que sur la pile.
     const gameboy = try arena.create(gb.GameBoy);
     const model = chooseModel(options.model, header.cgb_flag);
@@ -761,3 +772,6 @@ fn sdlError(what: []const u8) error{Sdl} {
 
 /// Plus grosse cartouche Game Boy Color (MBC5) : 8 Mio.
 const max_rom_size = 8 * 1024 * 1024;
+/// Plus petite cartouche (32 Kio, sans contrôleur) : en dessous, ce n'est
+/// pas une ROM complète.
+const min_rom_size = 32 * 1024;

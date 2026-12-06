@@ -79,7 +79,10 @@ Les échecs timer et `stat_lyc_onoff` peuvent sans doute se corriger à part, sa
 
   Ces trois tests visent bien la DMG, ce sont donc de vrais écarts. `boot_regs-dmgABC` passe.
 - **MBC1M (multicart)** : `multicart_rom_8Mb` échoue, comme l'indique [tests/mooneye.zig](tests/mooneye.zig).
-- **Registres E/S non implémentés touchés** (compteur `unimplemented_io_accesses`) : 4 accès dans Tetris, 1 à 2 dans Cristal. Ce sont probablement des écritures à des adresses inutilisées (ex. 0xFF7F), sans conséquence, mais à identifier.
+- **Registres E/S non implémentés touchés** (compteur `unimplemented_io_accesses`), identifiés (2026-12-06) :
+  - Tetris : une écriture `0xFF7F = 0x00` à chaque démarrage (et à chaque reset). La boucle d'initialisation en 0x028A (`ld hl, 0xFFFE ; ld b, 0x80 ; ld [hl-], a ; dec b ; jr nz`) efface 128 octets alors que la HRAM n'en a que 127 : le dernier tombe sur 0xFF7F, adresse inutilisée. Sans conséquence, rien à émuler.
+  - Pokémon Cristal : une écriture `0xFF56 = 0x00` au démarrage (0x0183, juste après IF et IE). C'est RP, le port infrarouge de la GBC, non implémenté. Le jeu ne s'en sert ensuite que pour le Cadeau Mystère. L'implémenter demande un champ sauvegardé de plus, donc une version 9 du format des save states.
+  - Pokémon Rouge : aucun.
 
 **Échecs attendus (hors périmètre, pas des bugs)** : les ROMs qui visent un autre modèle que DMG ou GBC (`-S`, `-sgb`, `-sgb2`, `-dmg0`, `-mgb`, `-A`, `-cgb`, `-C` dans `misc/`, qui tournent ici en mode DMG faute de drapeau GBC), et `madness/`, `manual-only/`, `utils/` (sans verdict automatique).
 
