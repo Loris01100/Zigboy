@@ -1,6 +1,7 @@
 //! Harnais pour les ROMs de test mooneye (emulator-only/mbc1, mbc2 et mbc5,
 //! acceptance/boot_regs-dmgABC, boot_div, boot_hwio, serial/boot_sclk_align,
-//! acceptance/timer, acceptance/ppu/stat_lyc_onoff).
+//! acceptance/timer, et les autres ROMs acceptance qui passent : interruptions,
+//! instr/daa, bits, oam_dma, une partie de ppu).
 //!
 //! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
 //! moment, B, C, D, E, H, L valent 3, 5, 8, 13, 21, 34 (Fibonacci) si le
@@ -219,9 +220,66 @@ test "timer tma_write_reloading" {
     try runMooneye(rom_dir ++ "acceptance/timer/tma_write_reloading.gb");
 }
 
-// acceptance/ppu : seulement stat_lyc_onoff pour l'instant. Les autres
-// demandent un timing au dot près (accès mémoire au bon M-cycle de
-// l'instruction, durée du mode 3 selon SCX et les sprites...).
+// Interruptions et IME : délai d'EI, DI/EI enchaînés, HALT, RETI, IF/IE.
+test "ei_sequence" {
+    try runMooneye(rom_dir ++ "acceptance/ei_sequence.gb");
+}
+test "ei_timing" {
+    try runMooneye(rom_dir ++ "acceptance/ei_timing.gb");
+}
+test "rapid_di_ei" {
+    try runMooneye(rom_dir ++ "acceptance/rapid_di_ei.gb");
+}
+test "halt_ime0_ei" {
+    try runMooneye(rom_dir ++ "acceptance/halt_ime0_ei.gb");
+}
+test "halt_ime1_timing" {
+    try runMooneye(rom_dir ++ "acceptance/halt_ime1_timing.gb");
+}
+test "reti_intr_timing" {
+    try runMooneye(rom_dir ++ "acceptance/reti_intr_timing.gb");
+}
+test "if_ie_registers" {
+    try runMooneye(rom_dir ++ "acceptance/if_ie_registers.gb");
+}
+
+// Instructions et bits non câblés des registres.
+test "instr daa" {
+    try runMooneye(rom_dir ++ "acceptance/instr/daa.gb");
+}
+test "bits mem_oam" {
+    try runMooneye(rom_dir ++ "acceptance/bits/mem_oam.gb");
+}
+test "bits reg_f" {
+    try runMooneye(rom_dir ++ "acceptance/bits/reg_f.gb");
+}
+test "bits unused_hwio-GS" {
+    try runMooneye(rom_dir ++ "acceptance/bits/unused_hwio-GS.gb");
+}
+
+// DMA OAM : copie, lecture de 0xFF46, sources possibles.
+test "oam_dma basic" {
+    try runMooneye(rom_dir ++ "acceptance/oam_dma/basic.gb");
+}
+test "oam_dma reg_read" {
+    try runMooneye(rom_dir ++ "acceptance/oam_dma/reg_read.gb");
+}
+test "oam_dma sources-GS" {
+    try runMooneye(rom_dir ++ "acceptance/oam_dma/sources-GS.gb");
+}
+
+// acceptance/ppu : seulement les ROMs qui passent. Les autres demandent un
+// timing au dot près (accès mémoire au bon M-cycle de l'instruction, durée
+// du mode 3 selon SCX et les sprites...).
 test "ppu stat_lyc_onoff" {
     try runMooneye(rom_dir ++ "acceptance/ppu/stat_lyc_onoff.gb");
+}
+test "ppu intr_2_mode0_timing" {
+    try runMooneye(rom_dir ++ "acceptance/ppu/intr_2_mode0_timing.gb");
+}
+test "ppu intr_2_mode3_timing" {
+    try runMooneye(rom_dir ++ "acceptance/ppu/intr_2_mode3_timing.gb");
+}
+test "ppu stat_irq_blocking" {
+    try runMooneye(rom_dir ++ "acceptance/ppu/stat_irq_blocking.gb");
 }
