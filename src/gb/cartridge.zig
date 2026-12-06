@@ -214,6 +214,63 @@ fn readRomBank(rom: []const u8, bank: usize, offset: u16) u8 {
     return if (index < rom.len) rom[index] else 0xFF;
 }
 
+/// MBC2 : jusqu'à 256 Kio de ROM (16 banques) et une RAM intégrée au
+/// contrôleur de 512 × 4 bits (l'en-tête annonce 0 octet de RAM).
+///
+/// Écritures dans 0x0000..0x3FFF = registres du contrôleur ; seul le bit 8
+/// de l'adresse compte, les autres bits sont ignorés :
+///   bit 8 à 0       RAMG : RAM activée si l'octet de poids faible vaut 0xA
+///   bit 8 à 1       ROMB : banque ROM sur 4 bits (0 → 1)
+/// 0x4000..0x7FFF n'a aucun registre.
+///
+/// La RAM n'a que 9 lignes d'adresse : ses 512 demi-octets se répètent
+/// dans toute la fenêtre 0xA000..0xBFFF. Les 4 bits hauts n'existent pas
+/// et se lisent à 1.
+pub const Mbc2 = struct {
+    pub const max_ram_size = 512;
+
+    rom: []const u8,
+    /// Toujours 512 : un champ, comme dans les autres contrôleurs, pour
+    /// que `Cartridge` les traite de la même façon.
+    ram_size: usize = max_ram_size,
+    /// Un demi-octet par case, rangé dans les 4 bits bas. Un .sav venu
+    /// d'ailleurs peut avoir les bits hauts remplis : `read` les ignore.
+    ram: [max_ram_size]u8 = @splat(0),
+    /// Vrai dès qu'une écriture atteint la RAM : la sauvegarde est à refaire.
+    ram_dirty: bool = false,
+    ram_enabled: bool = false,
+    rom_bank: u4 = 1,
+
+    pub fn init(rom: []const u8) Mbc2 {
+        return .{ .rom = rom };
+    }
+
+    pub fn read(self: *const Mbc2, addr: u16) u8 {
+        return switch (addr) {
+            0x0000...0x3FFF => readRomBank(self.rom, 0, addr),
+            0x4000...0x7FFF => readRomBank(self.rom, self.rom_bank, addr - 0x4000),
+            0xA000...0xBFFF => if (self.ram_enabled) 0xF0 | (self.ram[addr & 0x1FF] & 0x0F) else 0xFF,
+            else => 0xFF,
+        };
+    }
+
+    pub fn write(self: *Mbc2, addr: u16, value: u8) void {
+        switch (addr) {
+            0x0000...0x3FFF => if (addr & 0x0100 == 0) {
+                self.ram_enabled = (value & 0x0F) == 0x0A;
+            } else {
+                const bank: u4 = @truncate(value);
+                self.rom_bank = if (bank == 0) 1 else bank;
+            },
+            0xA000...0xBFFF => if (self.ram_enabled) {
+                self.ram[addr & 0x1FF] = value & 0x0F;
+                self.ram_dirty = true;
+            },
+            else => {},
+        }
+    }
+};
+
 /// MBC3 : jusqu'à 2 Mio de ROM (128 banques), 32 Kio de RAM (4 banques)
 /// et, pour les types 0x0F et 0x10, une horloge temps réel (voir rtc.zig).
 ///
@@ -357,6 +414,9 @@ pub const Cartridge = union(enum) {
     mbc1: Mbc1,
     mbc3: Mbc3,
     mbc5: Mbc5,
+    // Ajouté après les autres : le numéro de chaque type, écrit dans les
+    // fichiers d'état, ne change pas.
+    mbc2: Mbc2,
 
     /// `rom` doit vivre au moins aussi longtemps que la cartouche.
     pub fn init(rom: []const u8) Error!Cartridge {
@@ -365,6 +425,7 @@ pub const Cartridge = union(enum) {
             0x00 => .{ .rom_only = .{ .rom = rom } },
             0x01 => .{ .mbc1 = .init(rom, 0) },
             0x02, 0x03 => .{ .mbc1 = .init(rom, h.ram_size) },
+            0x05, 0x06 => .{ .mbc2 = .init(rom) },
             // 0x0F (horloge) et 0x11 n'ont pas de RAM.
             0x0F => .{ .mbc3 = .init(rom, 0, true) },
             0x10 => .{ .mbc3 = .init(rom, h.ram_size, true) },
@@ -389,6 +450,7 @@ pub const Cartridge = union(enum) {
             .mbc1 => |*c| c.read(addr),
             .mbc3 => |*c| c.read(addr),
             .mbc5 => |*c| c.read(addr),
+            .mbc2 => |*c| c.read(addr),
         };
     }
 
@@ -398,6 +460,7 @@ pub const Cartridge = union(enum) {
             .mbc1 => |*c| c.write(addr, value),
             .mbc3 => |*c| c.write(addr, value),
             .mbc5 => |*c| c.write(addr, value),
+            .mbc2 => |*c| c.write(addr, value),
         }
     }
 
@@ -426,7 +489,7 @@ pub const Cartridge = union(enum) {
     /// pile ne sert qu'à l'horloge.
     pub fn hasBattery(self: *const Cartridge) bool {
         return switch (self.header().cartridge_type) {
-            0x03, 0x0F, 0x10, 0x13, 0x1B, 0x1E => true,
+            0x03, 0x06, 0x0F, 0x10, 0x13, 0x1B, 0x1E => true,
             else => false,
         };
     }
@@ -435,7 +498,7 @@ pub const Cartridge = union(enum) {
     pub fn ram(self: *const Cartridge) []const u8 {
         return switch (self.*) {
             .rom_only => &.{},
-            inline .mbc1, .mbc3, .mbc5 => |*c| c.ram[0..c.ram_size],
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| c.ram[0..c.ram_size],
         };
     }
 
@@ -446,7 +509,7 @@ pub const Cartridge = union(enum) {
         if (bytes.len != self.ram().len) return error.SaveSizeMismatch;
         switch (self.*) {
             .rom_only => {},
-            inline .mbc1, .mbc3, .mbc5 => |*c| {
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| {
                 @memcpy(c.ram[0..c.ram_size], bytes);
                 c.ram_dirty = false;
             },
@@ -495,7 +558,7 @@ pub const Cartridge = union(enum) {
     pub fn ramDirty(self: *const Cartridge) bool {
         return switch (self.*) {
             .rom_only => false,
-            inline .mbc1, .mbc3, .mbc5 => |*c| c.ram_dirty,
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| c.ram_dirty,
         };
     }
 
@@ -503,7 +566,7 @@ pub const Cartridge = union(enum) {
     pub fn clearRamDirty(self: *Cartridge) void {
         switch (self.*) {
             .rom_only => {},
-            inline .mbc1, .mbc3, .mbc5 => |*c| c.ram_dirty = false,
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| c.ram_dirty = false,
         }
     }
 
@@ -526,7 +589,7 @@ pub const Cartridge = union(enum) {
         try state.write(w, &@as(Kind, self.*));
         switch (self.*) {
             .rom_only => {},
-            inline .mbc1, .mbc3, .mbc5 => |*c| {
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| {
                 try state.writeFields(w, c, unsaved);
                 try w.writeAll(c.ram[0..c.ram_size]);
             },
@@ -540,7 +603,7 @@ pub const Cartridge = union(enum) {
         if (kind != @as(Kind, self.*)) return error.InvalidState;
         switch (self.*) {
             .rom_only => {},
-            inline .mbc1, .mbc3, .mbc5 => |*c| {
+            inline .mbc1, .mbc2, .mbc3, .mbc5 => |*c| {
                 try state.readFields(r, c, unsaved);
                 try r.readSliceAll(c.ram[0..c.ram_size]);
             },
@@ -570,6 +633,7 @@ pub const Cartridge = union(enum) {
             .mbc1 => |*c| c.rom,
             .mbc3 => |*c| c.rom,
             .mbc5 => |*c| c.rom,
+            .mbc2 => |*c| c.rom,
         };
     }
 };
@@ -1116,13 +1180,104 @@ test "MBC5 sans RAM : 0xFF même activée" {
     try std.testing.expect(!cart.ramDirty());
 }
 
-test "sauvegarde : hasBattery pour 0x03, 0x0F, 0x10, 0x13, 0x1B et 0x1E" {
+test "MBC2 : types 0x05 et 0x06 reconnus, 512 demi-octets de RAM" {
+    const allocator = std.testing.allocator;
+    for ([_]u8{ 0x05, 0x06 }) |cartridge_type| {
+        // L'en-tête d'une cartouche MBC2 annonce 0 octet de RAM.
+        const rom = try fakeBankedRom(allocator, 16, cartridge_type, 0x00);
+        defer allocator.free(rom);
+        const cart = try Cartridge.init(rom);
+        try std.testing.expect(cart == .mbc2);
+        try std.testing.expectEqual(512, cart.ram().len);
+        try std.testing.expectEqual(cartridge_type == 0x06, cart.hasBattery());
+        try std.testing.expectEqual(512, cart.saveSize());
+    }
+}
+
+test "MBC2 : le bit 8 de l'adresse choisit RAMG ou ROMB" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 16, 0x05, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+
+    // Bit 8 à 1 : ROMB, n'importe où dans 0x0000..0x3FFF.
+    cart.write(0x0100, 0x05);
+    try std.testing.expectEqual(@as(u8, 5), cart.read(0x4000));
+    cart.write(0x3FFF, 0x0F);
+    try std.testing.expectEqual(@as(u8, 15), cart.read(0x7FFF));
+    // 4 bits seulement, et 0 devient 1.
+    cart.write(0x2100, 0x13);
+    try std.testing.expectEqual(@as(u8, 3), cart.read(0x4000));
+    cart.write(0x2100, 0x10);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    // La banque 0 reste en 0x0000..0x3FFF.
+    try std.testing.expectEqual(@as(u8, 0), cart.read(0x0000));
+
+    // Bit 8 à 0 : RAMG, la banque ROM ne bouge pas.
+    cart.write(0x3EFF, 0x0A);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    cart.write(0xA000, 0x07);
+    try std.testing.expectEqual(@as(u8, 0xF7), cart.read(0xA000));
+    // 0x4000..0x7FFF n'a pas de registre.
+    cart.write(0x4100, 0x02);
+    cart.write(0x6000, 0x00);
+    try std.testing.expectEqual(@as(u8, 1), cart.read(0x4000));
+    try std.testing.expectEqual(@as(u8, 0xF7), cart.read(0xA000));
+    // Seuls les 4 bits bas de RAMG comptent.
+    cart.write(0x0000, 0x1A);
+    try std.testing.expectEqual(@as(u8, 0xF7), cart.read(0xA000));
+    cart.write(0x0000, 0x00);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+}
+
+test "MBC2 : numéro de banque masqué selon la taille de la ROM" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x05, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+    cart.write(0x0100, 0x06); // 6 & 3 = 2
+    try std.testing.expectEqual(@as(u8, 2), cart.read(0x4000));
+}
+
+test "MBC2 : RAM de 4 bits répétée dans 0xA000..0xBFFF" {
+    const allocator = std.testing.allocator;
+    const rom = try fakeBankedRom(allocator, 4, 0x06, 0x00);
+    defer allocator.free(rom);
+    var cart = try Cartridge.init(rom);
+
+    // Désactivée : 0xFF, écriture perdue.
+    cart.write(0xA000, 0x05);
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA000));
+    try std.testing.expect(!cart.ramDirty());
+
+    cart.write(0x0000, 0x0A);
+    cart.write(0xA123, 0xAB);
+    try std.testing.expect(cart.ramDirty());
+    // Les 4 bits hauts se lisent à 1, la case se répète tous les 512 octets.
+    try std.testing.expectEqual(@as(u8, 0xFB), cart.read(0xA123));
+    try std.testing.expectEqual(@as(u8, 0xFB), cart.read(0xA323));
+    try std.testing.expectEqual(@as(u8, 0xFB), cart.read(0xBF23));
+    try std.testing.expectEqual(@as(u8, 0x0B), cart.ram()[0x123]);
+
+    // Un .sav venu d'ailleurs, bits hauts remplis : ignorés à la lecture.
+    var file: [512]u8 = @splat(0xFF);
+    file[0] = 0x34;
+    try cart.loadSave(&file, 0);
+    try std.testing.expect(!cart.ramDirty());
+    try std.testing.expectEqual(@as(u8, 0xF4), cart.read(0xA000));
+    try std.testing.expectEqual(@as(u8, 0xFF), cart.read(0xA001));
+    try std.testing.expectError(error.SaveSizeMismatch, cart.loadSave(file[0..256], 0));
+}
+
+test "sauvegarde : hasBattery pour 0x03, 0x06, 0x0F, 0x10, 0x13, 0x1B et 0x1E" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { u8, bool }{
         .{ 0x00, false }, .{ 0x01, false }, .{ 0x02, false }, .{ 0x03, true },
-        .{ 0x0F, true },  .{ 0x10, true },  .{ 0x11, false }, .{ 0x12, false },
-        .{ 0x13, true },  .{ 0x19, false }, .{ 0x1A, false }, .{ 0x1B, true },
-        .{ 0x1C, false }, .{ 0x1D, false }, .{ 0x1E, true },
+        .{ 0x05, false }, .{ 0x06, true },  .{ 0x0F, true },  .{ 0x10, true },
+        .{ 0x11, false }, .{ 0x12, false }, .{ 0x13, true },  .{ 0x19, false },
+        .{ 0x1A, false }, .{ 0x1B, true },  .{ 0x1C, false }, .{ 0x1D, false },
+        .{ 0x1E, true },
     };
     for (cases) |case| {
         const rom = try fakeBankedRom(allocator, 4, case[0], 0x02);

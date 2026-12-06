@@ -1,4 +1,4 @@
-//! Harnais pour les ROMs de test mooneye (emulator-only/mbc1 et mbc5,
+//! Harnais pour les ROMs de test mooneye (emulator-only/mbc1, mbc2 et mbc5,
 //! acceptance/boot_regs-dmgABC).
 //!
 //! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
@@ -18,7 +18,7 @@ const build_options = @import("build_options");
 const rom_dir = "test-roms/mooneye/";
 
 /// Délai maximal en M-cycles (~1,05 million par seconde émulée). Les ROMs
-/// mbc1 et mbc5 finissent en bien moins d'une seconde émulée.
+/// mbc1, mbc2 et mbc5 finissent en bien moins d'une seconde émulée.
 const max_cycles: u64 = 50_000_000;
 
 /// Opcode de LD B,B, le « point d'arrêt » des ROMs mooneye.
@@ -116,6 +116,27 @@ test "mbc1 rom_8Mb" {
 }
 test "mbc1 rom_16Mb" {
     try runMooneye(rom_dir ++ "emulator-only/mbc1/rom_16Mb.gb");
+}
+test "mbc2 bits_ramg" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/bits_ramg.gb");
+}
+test "mbc2 bits_romb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/bits_romb.gb");
+}
+test "mbc2 bits_unused" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/bits_unused.gb");
+}
+test "mbc2 ram" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/ram.gb");
+}
+test "mbc2 rom_512kb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/rom_512kb.gb");
+}
+test "mbc2 rom_1Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/rom_1Mb.gb");
+}
+test "mbc2 rom_2Mb" {
+    try runMooneye(rom_dir ++ "emulator-only/mbc2/rom_2Mb.gb");
 }
 test "mbc5 rom_512kb" {
     try runMooneye(rom_dir ++ "emulator-only/mbc5/rom_512kb.gb");

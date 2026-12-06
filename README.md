@@ -103,7 +103,7 @@ src/
 │   ├── gameboy.zig # racine du module : GameBoy (CPU + bus), sauvegardes d'état
 │   ├── cpu.zig     # processeur SM83
 │   ├── bus.zig     # carte mémoire, interruptions, DMA, HDMA, banques GBC
-│   ├── cartridge.zig, rtc.zig  # en-tête, MBC1/3/5, horloge MBC3
+│   ├── cartridge.zig, rtc.zig  # en-tête, MBC1/2/3/5, horloge MBC3
 │   ├── ppu.zig, apu.zig, timer.zig, joypad.zig
 │   ├── model.zig   # DMG ou CGB
 │   └── state.zig   # encodage des sauvegardes d'état
