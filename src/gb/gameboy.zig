@@ -52,6 +52,15 @@ pub const GameBoy = struct {
         b.model = which;
         b.ppu.cgb = which == .cgb;
         b.apu.cgb = which == .cgb;
+        // Compteur interne du timer laissé par la ROM de boot d'une DMG
+        // (révisions A, B, C et MGB) quand le CPU arrive en 0x0100. Il
+        // fixe DIV et la phase de l'horloge série (mooneye
+        // boot_div-dmgABCmgb, boot_hwio-dmgABCmgb,
+        // serial/boot_sclk_align-dmgABCmgb).
+        if (which == .dmg) b.timer.counter = 0xABCC;
+        // La ROM de boot finit pendant une trame : l'interruption VBlank
+        // est déjà demandée dans IF (IF lu 0xE1).
+        b.if_ = Interrupt.vblank.mask();
         return .{ .cpu = Cpu.initModel(which), .bus = b };
     }
 
@@ -81,10 +90,13 @@ pub const GameBoy = struct {
     // du changement de vitesse (u16) et `Bus.serializeCgb`, puis l'horloge
     // de la cartouche s'il y en a une, le blocage du CPU par un opcode
     // illégal (bool, version 6), et enfin le rechargement de TIMA en
-    // attente ou en cours et le bit LY = LYC de STAT (3 bool, version 7)
+    // attente ou en cours et le bit LY = LYC de STAT (3 bool, version 7),
+    // puis les bits restants du transfert série (u4, version 8)
     // (voir les `serialize` de chaque composant et state.zig).
     //
-    // La version 6, sans ces trois bool, se charge encore : aucun
+    // La version 7, sans ce dernier octet, se charge encore : aucun
+    // transfert série n'est en cours (avant la version 8, il finissait
+    // dès l'écriture dans SC). La version 6, sans ces trois bool, se charge encore : aucun
     // rechargement de TIMA n'est en cours et le bit LY = LYC est
     // recalculé. La version 5, sans le blocage, aussi : le CPU n'est
     // alors pas bloqué. La version 4, sans l'horloge, aussi : l'horloge
@@ -110,6 +122,7 @@ pub const GameBoy = struct {
         try state.write(w, &self.bus.timer.reload_pending);
         try state.write(w, &self.bus.timer.reloading);
         try state.write(w, &self.bus.ppu.lyc_match);
+        try state.write(w, &self.bus.serial_bits);
     }
 
     /// Recharge un état écrit par `saveState`. Tout ou rien : en cas
@@ -160,6 +173,11 @@ pub const GameBoy = struct {
             try state.read(&r, &next.bus.timer.reloading);
             try state.read(&r, &next.bus.ppu.lyc_match);
         }
+        // Avant la version 8, un transfert série finissait dès l'écriture
+        // dans SC : aucun n'était en cours.
+        next.bus.serial_bits = 0;
+        if (version >= 8) try state.read(&r, &next.bus.serial_bits);
+        if (next.bus.serial_bits > 8) return error.InvalidState;
         if (r.bufferedLen() != 0) return error.InvalidState; // octets en trop
         self.* = next.*;
     }
@@ -189,6 +207,7 @@ test "step : exécute une instruction et fait avancer le timer d'autant" {
     var buf: [32 * 1024]u8 = undefined;
     // 0x0100 : NOP. 0x0101 : JP 0x0101 (4 M-cycles), en boucle.
     var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x00, 0xC3, 0x01, 0x01 }));
+    gameboy.bus.timer.counter = 0; // au lieu de la valeur laissée par le boot
 
     try std.testing.expectEqual(@as(u8, 1), gameboy.step());
     try std.testing.expectEqual(@as(u16, 0x0101), gameboy.cpu.pc);
@@ -442,9 +461,9 @@ test "save state : la version 3 se charge encore, en DMG seulement" {
 
     // Le même état en version 3 : sans l'octet du modèle (après le CRC,
     // en 10) ni la partie GBC de la fin, ni le blocage du CPU (v6), ni
-    // les 3 bool de la version 7.
+    // les 3 bool de la version 7, ni le transfert série (v8).
     const header = 4 + 2 + 4;
-    const cgb_tail = 2 + 1 + 1 + 1 + (2 + 2 + 1 + 1) + 2 + 1 + 1 + 3; // + locked (v6), + v7
+    const cgb_tail = 2 + 1 + 1 + 1 + (2 + 2 + 1 + 1) + 2 + 1 + 1 + 3 + 1; // + locked (v6), + v7, + v8
     const v3 = try std.mem.concat(allocator, u8, &.{ saved[0..header], saved[header + 1 .. saved.len - cgb_tail] });
     defer allocator.free(v3);
     std.mem.writeInt(u16, v3[4..6], 3, .little);
@@ -470,10 +489,10 @@ test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
     defer allocator.free(saved);
     // Fin du fichier : pause (2), double_speed, speed_switch_armed,
     // apu_half_cycle, hdma (src 2, dst 2, length, active), dma_stall (2), opri,
-    // puis locked et les 3 bool de la version 7.
+    // puis locked, les 3 bool de la version 7 et le transfert série (v8).
     const bad = try allocator.dupe(u8, saved);
     defer allocator.free(bad);
-    bad[bad.len - 16] = 1; // double_speed
+    bad[bad.len - 17] = 1; // double_speed
     try std.testing.expectError(error.InvalidState, mono.loadState(allocator, bad));
 
     var color = GameBoy.initModel(cart, .cgb);
@@ -481,7 +500,7 @@ test "save state : double vitesse en DMG ou HDMA hors VRAM refusés" {
     defer allocator.free(color_state);
     const bad_dst = try allocator.dupe(u8, color_state);
     defer allocator.free(bad_dst);
-    std.mem.writeInt(u16, bad_dst[bad_dst.len - 11 ..][0..2], 0xA000, .little); // hdma.dst
+    std.mem.writeInt(u16, bad_dst[bad_dst.len - 12 ..][0..2], 0xA000, .little); // hdma.dst
     try std.testing.expectError(error.InvalidState, color.loadState(allocator, bad_dst));
 }
 
@@ -536,7 +555,7 @@ test "save state : l'horloge de la cartouche est sauvée, la version 4 la garde"
     // Deux fois les registres (secondes, minutes, heures, jours sur 2
     // octets, halt, retenue), latch_last, subsecond.
     const rtc_size = 2 * 7 + 1 + 4;
-    const locked_size = 1 + 3; // versions 6 et 7
+    const locked_size = 1 + 3 + 1; // versions 6, 7 et 8
     const v4 = try allocator.dupe(u8, saved[0 .. saved.len - rtc_size - locked_size]);
     defer allocator.free(v4);
     std.mem.writeInt(u16, v4[4..6], 4, .little);
@@ -582,10 +601,10 @@ test "save state : le blocage du CPU est sauvé, la version 5 ne l'a pas" {
     try gameboy.loadState(allocator, saved);
     try std.testing.expect(gameboy.cpu.locked);
 
-    // Le même état en version 5 : sans l'octet du blocage ni les 3 de la
-    // version 7. Le CPU repart débloqué, même s'il l'était au moment du
-    // chargement.
-    const v5 = try allocator.dupe(u8, saved[0 .. saved.len - 4]);
+    // Le même état en version 5 : sans l'octet du blocage, ni les 3 de la
+    // version 7, ni celui de la version 8. Le CPU repart débloqué, même
+    // s'il l'était au moment du chargement.
+    const v5 = try allocator.dupe(u8, saved[0 .. saved.len - 5]);
     defer allocator.free(v5);
     std.mem.writeInt(u16, v5[4..6], 5, .little);
     try gameboy.loadState(allocator, v5);
@@ -594,7 +613,7 @@ test "save state : le blocage du CPU est sauvé, la version 5 ne l'a pas" {
     // Un bool impossible est refusé.
     const bad = try allocator.dupe(u8, saved);
     defer allocator.free(bad);
-    bad[bad.len - 4] = 2;
+    bad[bad.len - 5] = 2;
     try std.testing.expectError(error.InvalidState, gameboy.loadState(allocator, bad));
 }
 
@@ -618,12 +637,41 @@ test "save state : rechargement de TIMA et bit LY = LYC sauvés, la version 6 ne
 
     // Le même état en version 6 : rien en attente, bit recalculé (LY = 0,
     // LYC = 0x42).
-    const v6 = try allocator.dupe(u8, saved[0 .. saved.len - 3]);
+    const v6 = try allocator.dupe(u8, saved[0 .. saved.len - 4]);
     defer allocator.free(v6);
     std.mem.writeInt(u16, v6[4..6], 6, .little);
     try gameboy.loadState(allocator, v6);
     try std.testing.expect(!gameboy.bus.timer.reload_pending);
     try std.testing.expect(!gameboy.bus.ppu.lyc_match);
+}
+
+test "save state : transfert série en cours sauvé, la version 7 ne l'a pas" {
+    const allocator = std.testing.allocator;
+    var buf: [32 * 1024]u8 = undefined;
+    var gameboy = GameBoy.init(try testRom(&buf, &.{ 0x18, 0xFE })); // JR -2
+    gameboy.bus.write(0xFF02, 0x81);
+    for (0..300) |_| _ = gameboy.step();
+    const bits = gameboy.bus.serial_bits;
+    try std.testing.expect(bits > 0 and bits < 8);
+    const saved = try saveToSlice(&gameboy);
+    defer allocator.free(saved);
+
+    gameboy.bus.serial_bits = 0;
+    try gameboy.loadState(allocator, saved);
+    try std.testing.expectEqual(bits, gameboy.bus.serial_bits);
+
+    // Plus de 8 bits restants : impossible.
+    const bad = try allocator.dupe(u8, saved);
+    defer allocator.free(bad);
+    bad[bad.len - 1] = 9;
+    try std.testing.expectError(error.InvalidState, gameboy.loadState(allocator, bad));
+
+    // Le même état en version 7 : aucun transfert en cours.
+    const v7 = try allocator.dupe(u8, saved[0 .. saved.len - 1]);
+    defer allocator.free(v7);
+    std.mem.writeInt(u16, v7[4..6], 7, .little);
+    try gameboy.loadState(allocator, v7);
+    try std.testing.expectEqual(@as(u4, 0), gameboy.bus.serial_bits);
 }
 
 test {

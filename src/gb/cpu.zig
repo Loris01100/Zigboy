@@ -308,7 +308,11 @@ pub const Cpu = struct {
     /// `addr` est aussi incrémenté ou décrémenté.
     fn access(self: *Cpu, bus: anytype, comptime kind: OamAccess, addr: u16) u8 {
         self.oamBug(bus, kind, addr);
-        const value = bus.read(addr);
+        // Un bus qui sait où en est l'instruction (`Bus.readAt`) lit les
+        // registres qui bougent à chaque M-cycle (DIV) au bon moment ;
+        // celui des tests SST n'en a pas besoin.
+        const B = @typeInfo(@TypeOf(bus)).pointer.child;
+        const value = if (comptime @hasDecl(B, "readAt")) bus.readAt(addr, self.mc) else bus.read(addr);
         self.mc +%= 1;
         return value;
     }

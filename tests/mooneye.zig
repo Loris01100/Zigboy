@@ -1,5 +1,6 @@
 //! Harnais pour les ROMs de test mooneye (emulator-only/mbc1, mbc2 et mbc5,
-//! acceptance/boot_regs-dmgABC, acceptance/timer, acceptance/ppu/stat_lyc_onoff).
+//! acceptance/boot_regs-dmgABC, boot_div, boot_hwio, serial/boot_sclk_align,
+//! acceptance/timer, acceptance/ppu/stat_lyc_onoff).
 //!
 //! Une ROM mooneye signale sa fin en exécutant LD B,B (opcode 0x40). À ce
 //! moment, B, C, D, E, H, L valent 3, 5, 8, 13, 21, 34 (Fibonacci) si le
@@ -76,6 +77,18 @@ fn runMooneye(path: []const u8) !void {
 // (mode de compatibilité), cas que Zigboy n'émule pas.
 test "boot_regs-dmgABC" {
     try runMooneye(rom_dir ++ "acceptance/boot_regs-dmgABC.gb");
+}
+
+// État laissé par la ROM de boot d'une DMG : phase interne de DIV, valeur
+// des registres d'E/S, alignement de l'horloge série.
+test "boot_div-dmgABCmgb" {
+    try runMooneye(rom_dir ++ "acceptance/boot_div-dmgABCmgb.gb");
+}
+test "boot_hwio-dmgABCmgb" {
+    try runMooneye(rom_dir ++ "acceptance/boot_hwio-dmgABCmgb.gb");
+}
+test "serial boot_sclk_align-dmgABCmgb" {
+    try runMooneye(rom_dir ++ "acceptance/serial/boot_sclk_align-dmgABCmgb.gb");
 }
 
 // multicart_rom_8Mb vise une cartouche multi-jeux au câblage particulier

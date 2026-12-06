@@ -33,26 +33,23 @@ const menu =
     \\tap start; wait 20
     \\tap a; wait 10; tap right; wait 10; tap a; wait 30
     \\tap start; wait 20
-    \\check depart 34FE12E6B95E73F1
+    \\check depart C4EAC8FAE271577E
 ;
 
-/// Une pièce par ligne, jusqu'à compléter la rangée du bas : elle
-/// disparaît, LINES passe à 1 et le score de 82 à 122 (+40, une ligne au
-/// niveau 0).
+/// Deux J retournés à plat à gauche, puis un I couché à droite : la
+/// rangée du bas est complète, elle disparaît, LINES passe à 1 et le
+/// score à 87 (47 de descente rapide, +40 pour une ligne au niveau 0).
 const line_clear = menu ++
     \\
-    \\tap a; tap left; tap left; tap left; drop
-    \\tap left; tap left; drop
-    \\tap a; tap a; tap right; drop
-    \\tap left; tap left; tap left; drop
-    \\drop
-    \\tap a; tap a; tap right; tap right; tap right; tap right; hold down; wait 70; rel down
+    \\tap a; tap a; tap left; tap left; tap left; drop
+    \\tap a; tap a; drop
+    \\tap right; tap right; tap right; hold down; wait 70; rel down
     \\wait 90
-    \\check ligne 351986D19CC6D607
+    \\check ligne 00A44BA3E14349C1
 ;
 
 /// Une partie empilée jusqu'au game over, puis Start : tableau des scores
-/// (184), Start pour valider le nom, Start : nouvelle partie, terrain vide.
+/// (148), Start pour valider le nom, Start : nouvelle partie, terrain vide.
 const game_over = menu ++
     \\
     \\wait 30; tap a; wait 2; tap left; tap left; wait 2; hold down; wait 60; rel down; wait 20
@@ -76,11 +73,11 @@ const game_over = menu ++
     \\tap right; tap right; tap right; tap right; drop
     \\tap left; tap left; drop
     \\drop; drop; drop; drop
-    \\check gameover ABA5EBC8E0F7D21A
+    \\check gameover CB81F64BDBD158EC
     \\wait 320; tap start; wait 60
-    \\check scores FBDF18408045693B
+    \\check scores 1BB444FD9F84F9E4
     \\tap start; wait 60; tap start; wait 60
-    \\check relance 1989D2455D6B7A4A
+    \\check relance 1427306A54982DB1
 ;
 
 test "Tetris : menus, pièces, ligne complète" {

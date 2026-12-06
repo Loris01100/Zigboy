@@ -77,6 +77,9 @@ pub const Bus = struct {
     sb: u8 = 0,
     /// SC (0xFF02) : contrôle du port série (bit 7 = transfert, bit 0 = horloge).
     sc: u8 = 0,
+    /// Bits du transfert série en cours (horloge interne) qui restent à
+    /// décaler ; 0 = aucun transfert. Sauvé à part (version 8).
+    serial_bits: u4 = 0,
     /// Tout ce que le jeu a envoyé sur le port série.
     serial: SerialOutput = .{},
     /// DIV, TIMA, TMA, TAC (0xFF04..0xFF07).
@@ -173,6 +176,16 @@ pub const Bus = struct {
         };
     }
 
+    /// Lecture par le CPU pendant le M-cycle `m_cycle` de l'instruction en
+    /// cours (0 = lecture de l'opcode). Les périphériques n'avancent
+    /// qu'après l'instruction entière : DIV est projeté de `m_cycle`
+    /// M-cycles en avant pour donner la valeur que voit le vrai CPU
+    /// (mooneye boot_div). Le reste se lit comme avec `read`.
+    pub fn readAt(self: *Bus, addr: u16, m_cycle: u8) u8 {
+        if (addr == 0xFF04) return @truncate((self.timer.counter +% @as(u16, m_cycle) * 4) >> 8);
+        return self.read(addr);
+    }
+
     pub fn write(self: *Bus, addr: u16, value: u8) void {
         switch (addr) {
             // Sur ROM : la cartouche décide (ignoré en ROM ONLY,
@@ -223,6 +236,7 @@ pub const Bus = struct {
         const shift: u4 = if (self.double_speed) 14 else 13;
         const edges = ((self.timer.counter >> shift) -% (div_before >> shift)) & 0x07;
         for (0..edges) |_| self.apu.clockFrameSequencer();
+        self.tickSerial(div_before);
         if (self.double_speed) {
             const total = @as(u16, m_cycles) + self.apu_half_cycle;
             self.apu_half_cycle = @intCast(total % 2);
@@ -236,6 +250,28 @@ pub const Bus = struct {
         // elle ne va pas plus vite en double vitesse.
         self.cart.tick(@as(u32, m_cycles) * dots);
         if (irq.hblank and self.hdma.active) self.hdmaBlock();
+    }
+
+    /// Horloge série interne : elle est divisée du compteur du timer, donc
+    /// alignée sur sa remise à zéro et non sur l'écriture dans SC. Un bit
+    /// est décalé à chaque front descendant du bit 8 du compteur (8192 Hz,
+    /// un octet en 1024 M-cycles), ou du bit 3 en mode rapide de la GBC
+    /// (SC bit 1, 262144 Hz). En double vitesse, le compteur va deux fois
+    /// plus vite, l'horloge série aussi. Personne n'est branché : on reçoit
+    /// des 1. Après le 8e bit, SC bit 7 retombe et l'interruption Série est
+    /// demandée.
+    fn tickSerial(self: *Bus, div_before: u16) void {
+        if (self.serial_bits == 0) return;
+        const shift: u4 = if (self.model == .cgb and self.sc & 0x02 != 0) 4 else 9;
+        var edges = ((self.timer.counter >> shift) -% (div_before >> shift)) & 0x07;
+        while (edges > 0 and self.serial_bits > 0) : (edges -= 1) {
+            self.sb = self.sb << 1 | 1;
+            self.serial_bits -= 1;
+            if (self.serial_bits == 0) {
+                self.sc &= 0x7F;
+                self.requestInterrupt(.serial);
+            }
+        }
     }
 
     /// Appelée par l'instruction STOP : si KEY1 demande un changement de
@@ -311,12 +347,14 @@ pub const Bus = struct {
             0xFF02 => {
                 self.sc = value;
                 // 0x81 = démarrer un transfert (bit 7) avec l'horloge interne
-                // (bit 0). Pas de second Game Boy branché : on capture l'octet
-                // et on déclare le transfert terminé tout de suite.
+                // (bit 0). On capture l'octet tout de suite ; les 8 bits
+                // sont ensuite décalés au rythme de l'horloge série (voir
+                // `tickSerial`). Avec l'horloge externe, personne n'est
+                // branché : le transfert ne finit jamais.
                 if (value & 0x81 == 0x81) {
                     self.serial.push(self.sb);
-                    self.sc &= 0x7F;
-                }
+                    self.serial_bits = 8;
+                } else self.serial_bits = 0;
             },
             0xFF04...0xFF07 => {
                 // Remettre DIV à 0 quand son bit 4 (5 en double vitesse)
@@ -651,8 +689,20 @@ test "port série : 'P' dans SB puis 0x81 dans SC remplit le tampon" {
     bus.write(0xFF02, 0x81);
 
     try std.testing.expectEqualStrings("P", bus.serial.slice());
-    // Transfert terminé : bit 7 de SC retombé à 0 (bits 1-6 lus à 1).
+    // Transfert en cours : bit 7 de SC encore à 1 (bits 1-6 lus à 1).
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF02));
+    // 8 bits à 8192 Hz : 1024 M-cycles au plus, les fronts de l'horloge
+    // étant alignés sur le compteur du timer.
+    bus.timer.counter = 0;
+    for (0..1023) |_| bus.tick(1);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF02));
+    try std.testing.expectEqual(@as(u8, 0), bus.if_ & Interrupt.serial.mask());
+    bus.tick(1);
+    // Transfert terminé : bit 7 retombé, interruption demandée, et SB a
+    // reçu des 1 (personne au bout du câble).
     try std.testing.expectEqual(@as(u8, 0x7F), bus.read(0xFF02));
+    try std.testing.expect(bus.if_ & Interrupt.serial.mask() != 0);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF01));
     try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
 }
 
