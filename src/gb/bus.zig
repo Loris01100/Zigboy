@@ -3,7 +3,8 @@
 //!   0x0000..0x7FFF  ROM de la cartouche
 //!   0x8000..0x9FFF  VRAM
 //!   0xA000..0xBFFF  RAM de la cartouche (gérée par la cartouche)
-//!   0xC000..0xDFFF  WRAM
+//!   0xC000..0xCFFF  WRAM, banque 0
+//!   0xD000..0xDFFF  WRAM, banque 1 (1 à 7 sur GBC, choisie par SVBK)
 //!   0xE000..0xFDFF  echo RAM (miroir de 0xC000..0xDDFF)
 //!   0xFE00..0xFE9F  OAM
 //!   0xFEA0..0xFEFF  zone inutilisable
@@ -44,7 +45,12 @@ pub const Bus = struct {
     /// Fixé par `GameBoy.initModel`, constant ensuite. Pas dans les
     /// sauvegardes d'état : il découle de la cartouche et des options.
     model: Model = .dmg,
-    wram: [0x2000]u8 = @splat(0),
+    /// 8 banques de 4 Kio, à la suite. La Game Boy n'utilise que les
+    /// banques 0 et 1.
+    wram: [wram_bank_size * 8]u8 = @splat(0),
+    /// SVBK (0xFF70) : la banque vue en 0xD000..0xDFFF, de 1 à 7. Reste
+    /// à 1 en mode DMG, où le registre n'existe pas.
+    wram_bank: u3 = 1,
     hram: [0x7F]u8 = @splat(0),
     ie: u8 = 0,
     /// P1/JOYP (0xFF00) : état des touches et sélection du groupe.
@@ -73,6 +79,8 @@ pub const Bus = struct {
     /// pas encore implémentés.
     unimplemented_io_accesses: u64 = 0,
 
+    const wram_bank_size = 0x1000;
+
     pub fn init(cart: Cartridge) Bus {
         return .{ .cart = cart };
     }
@@ -85,7 +93,7 @@ pub const Bus = struct {
     pub fn serialize(self: *const Bus, w: *std.Io.Writer) std.Io.Writer.Error!void {
         try w.writeAll(&self.wram);
         try w.writeAll(&self.hram);
-        try w.writeAll(&.{ self.ie, self.if_, self.sb, self.sc });
+        try w.writeAll(&.{ self.ie, self.if_, self.sb, self.sc, self.wram_bank });
         try self.cart.serialize(w);
         try self.joypad.serialize(w);
         try self.timer.serialize(w);
@@ -96,9 +104,11 @@ pub const Bus = struct {
     pub fn deserialize(self: *Bus, r: *std.Io.Reader) state.ReadError!void {
         try r.readSliceAll(&self.wram);
         try r.readSliceAll(&self.hram);
-        var regs: [4]u8 = undefined;
+        var regs: [5]u8 = undefined;
         try r.readSliceAll(&regs);
-        self.ie, self.if_, self.sb, self.sc = regs;
+        self.ie, self.if_, self.sb, self.sc, const bank = regs;
+        if (bank < 1 or bank > 7) return error.InvalidState;
+        self.wram_bank = @intCast(bank);
         try self.cart.deserialize(r);
         try self.joypad.deserialize(r);
         try self.timer.deserialize(r);
@@ -109,10 +119,9 @@ pub const Bus = struct {
     pub fn read(self: *Bus, addr: u16) u8 {
         return switch (addr) {
             0x0000...0x7FFF => self.cart.read(addr),
-            0x8000...0x9FFF => self.ppu.vram[addr - 0x8000],
+            0x8000...0x9FFF => self.ppu.vram[self.ppu.vramIndex(addr)],
             0xA000...0xBFFF => self.cart.read(addr),
-            0xC000...0xDFFF => self.wram[addr - 0xC000],
-            0xE000...0xFDFF => self.wram[addr - 0xE000],
+            0xC000...0xFDFF => self.wram[self.wramIndex(addr)],
             0xFE00...0xFE9F => self.ppu.oam[addr - 0xFE00],
             0xFEA0...0xFEFF => 0xFF,
             0xFF00...0xFF7F => self.readIo(addr),
@@ -126,16 +135,23 @@ pub const Bus = struct {
             // Sur ROM : la cartouche décide (ignoré en ROM ONLY,
             // registres de banque pour les MBC).
             0x0000...0x7FFF => self.cart.write(addr, value),
-            0x8000...0x9FFF => self.ppu.vram[addr - 0x8000] = value,
+            0x8000...0x9FFF => self.ppu.vram[self.ppu.vramIndex(addr)] = value,
             0xA000...0xBFFF => self.cart.write(addr, value),
-            0xC000...0xDFFF => self.wram[addr - 0xC000] = value,
-            0xE000...0xFDFF => self.wram[addr - 0xE000] = value,
+            0xC000...0xFDFF => self.wram[self.wramIndex(addr)] = value,
             0xFE00...0xFE9F => self.ppu.oam[addr - 0xFE00] = value,
             0xFEA0...0xFEFF => {},
             0xFF00...0xFF7F => self.writeIo(addr, value),
             0xFF80...0xFFFE => self.hram[addr - 0xFF80] = value,
             0xFFFF => self.ie = value,
         }
+    }
+
+    /// Index dans `wram` de l'adresse `addr` (0xC000..0xFDFF, echo RAM
+    /// comprise) : 0xC000 et 0xE000 tombent toutes deux sur l'octet 0.
+    fn wramIndex(self: *const Bus, addr: u16) usize {
+        const offset = addr & 0x1FFF;
+        if (offset < wram_bank_size) return offset;
+        return @as(usize, self.wram_bank) * wram_bank_size + (offset - wram_bank_size);
     }
 
     /// Fait avancer les composants (timer, PPU, APU) de `m_cycles`
@@ -182,6 +198,10 @@ pub const Bus = struct {
             0xFF10...0xFF3F => self.apu.read(addr),
             0xFF44 => if (self.doctor_mode) 0x90 else self.ppu.read(addr),
             0xFF40...0xFF43, 0xFF45...0xFF4B => self.ppu.read(addr),
+            // Registres de la GBC : absents sur Game Boy, lus 0xFF.
+            0xFF4F => if (self.model == .cgb) self.ppu.readVbk() else 0xFF,
+            // Seuls les bits 0 à 2 existent.
+            0xFF70 => if (self.model == .cgb) 0xF8 | @as(u8, self.wram_bank) else 0xFF,
             else => self.unimplementedRead(),
         };
     }
@@ -215,6 +235,11 @@ pub const Bus = struct {
             0xFF10...0xFF3F => self.apu.write(addr, value),
             0xFF46 => self.oamDma(value),
             0xFF40...0xFF45, 0xFF47...0xFF4B => self.requestPpuInterrupts(self.ppu.write(addr, value)),
+            0xFF4F => if (self.model == .cgb) self.ppu.writeVbk(value),
+            // Choisir la banque 0 donne la banque 1.
+            0xFF70 => if (self.model == .cgb) {
+                self.wram_bank = @max(1, @as(u3, @truncate(value)));
+            },
             else => self.unimplemented_io_accesses += 1,
         }
     }
@@ -276,6 +301,94 @@ test "echo RAM : une écriture en 0xC010 se relit en 0xE010" {
     // Et dans l'autre sens.
     bus.write(0xE020, 0xA5);
     try std.testing.expectEqual(@as(u8, 0xA5), bus.read(0xC020));
+}
+
+/// Comme `testBus`, mais en mode Game Boy Color.
+fn testBusCgb(buf: *[32 * 1024]u8) !Bus {
+    var bus = try testBus(buf);
+    bus.model = .cgb;
+    return bus;
+}
+
+test "SVBK : 7 banques de WRAM en 0xD000, la banque 0 fixe en 0xC000" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+
+    try std.testing.expectEqual(@as(u8, 0xF9), bus.read(0xFF70));
+    for (1..8) |bank| {
+        bus.write(0xFF70, @intCast(bank));
+        bus.write(0xD000, @intCast(0x10 + bank));
+        bus.write(0xDFFF, @intCast(0x20 + bank));
+    }
+    bus.write(0xC000, 0xAA);
+    for (1..8) |bank| {
+        bus.write(0xFF70, @intCast(bank));
+        try std.testing.expectEqual(@as(u8, @intCast(0xF8 | bank)), bus.read(0xFF70));
+        try std.testing.expectEqual(@as(u8, @intCast(0x10 + bank)), bus.read(0xD000));
+        try std.testing.expectEqual(@as(u8, @intCast(0x20 + bank)), bus.read(0xDFFF));
+        try std.testing.expectEqual(@as(u8, 0xAA), bus.read(0xC000));
+    }
+    try std.testing.expectEqual(@as(u8, 0x17), bus.wram[7 * 0x1000]);
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "SVBK : 0 choisit la banque 1, seuls les bits 0-2 comptent" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+
+    bus.write(0xFF70, 1);
+    bus.write(0xD123, 0x42);
+    bus.write(0xFF70, 3);
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0xD123));
+    bus.write(0xFF70, 0);
+    try std.testing.expectEqual(@as(u8, 0xF9), bus.read(0xFF70));
+    try std.testing.expectEqual(@as(u8, 0x42), bus.read(0xD123));
+    bus.write(0xFF70, 0xFA); // bits 0-2 = 2
+    try std.testing.expectEqual(@as(u8, 0xFA), bus.read(0xFF70));
+}
+
+test "SVBK : l'echo RAM suit la banque choisie" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+
+    bus.write(0xFF70, 5);
+    bus.write(0xD010, 0x5A);
+    try std.testing.expectEqual(@as(u8, 0x5A), bus.read(0xF010));
+    bus.write(0xFDFF, 0xA5);
+    try std.testing.expectEqual(@as(u8, 0xA5), bus.read(0xDDFF));
+    bus.write(0xFF70, 1);
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0xF010));
+}
+
+test "VBK via le bus : la banque 1 de la VRAM est distincte de la 0" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBusCgb(&buf);
+
+    try std.testing.expectEqual(@as(u8, 0xFE), bus.read(0xFF4F));
+    bus.write(0x8000, 0x11);
+    bus.write(0xFF4F, 1);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF4F));
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0x8000));
+    bus.write(0x9FFF, 0x22);
+    try std.testing.expectEqual(@as(u8, 0x22), bus.ppu.vram[0x3FFF]);
+    bus.write(0xFF4F, 0);
+    try std.testing.expectEqual(@as(u8, 0x11), bus.read(0x8000));
+    try std.testing.expectEqual(@as(u8, 0), bus.read(0x9FFF));
+    try std.testing.expectEqual(@as(u64, 0), bus.unimplemented_io_accesses);
+}
+
+test "mode DMG : SVBK et VBK lus 0xFF, écritures sans effet" {
+    var buf: [32 * 1024]u8 = undefined;
+    var bus = try testBus(&buf);
+
+    bus.write(0xD000, 0x33);
+    bus.write(0x8000, 0x44);
+    bus.write(0xFF70, 3);
+    bus.write(0xFF4F, 1);
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF70));
+    try std.testing.expectEqual(@as(u8, 0xFF), bus.read(0xFF4F));
+    try std.testing.expectEqual(@as(u8, 0x33), bus.read(0xD000));
+    try std.testing.expectEqual(@as(u8, 0x44), bus.read(0x8000));
 }
 
 test "écriture dans la zone ROM : rien ne change" {

@@ -97,7 +97,9 @@ const lcdc_window_map: u8 = 0x40;
 pub const screen_width = 160;
 pub const screen_height = vblank_line;
 
+/// Taille d'une banque de VRAM. La GBC en a 2, la Game Boy une seule.
 pub const vram_size = 0x2000;
+pub const vram_banks = 2;
 pub const oam_size = 0xA0;
 
 const sprite_count = oam_size / 4;
@@ -132,8 +134,13 @@ const Sprite = struct {
 };
 
 pub const Ppu = struct {
-    /// VRAM (0x8000..0x9FFF), indexée depuis 0.
-    vram: [vram_size]u8 = @splat(0),
+    /// VRAM (0x8000..0x9FFF) : banque 0 dans `vram[0..vram_size]`,
+    /// banque 1 (GBC seulement) juste après. Le rendu lit la banque 0
+    /// directement ; le CPU passe par `vramIndex`.
+    vram: [vram_size * vram_banks]u8 = @splat(0),
+    /// VBK (0xFF4F) : la banque de VRAM que voit le CPU. Reste à 0 en
+    /// mode DMG, où le bus ignore le registre.
+    vram_bank: u1 = 0,
     /// OAM (0xFE00..0xFE9F), indexée depuis 0 : 40 sprites × 4 octets.
     oam: [oam_size]u8 = @splat(0),
 
@@ -197,6 +204,21 @@ pub const Ppu = struct {
 
     pub fn deserialize(self: *Ppu, r: *std.Io.Reader) state.ReadError!void {
         try state.read(r, self);
+    }
+
+    /// Index dans `vram` de l'adresse CPU `addr` (0x8000..0x9FFF), dans
+    /// la banque choisie par VBK.
+    pub fn vramIndex(self: *const Ppu, addr: u16) usize {
+        return @as(usize, self.vram_bank) * vram_size + (addr - 0x8000);
+    }
+
+    /// VBK (0xFF4F) : seul le bit 0 existe, les autres se lisent à 1.
+    pub fn readVbk(self: *const Ppu) u8 {
+        return 0xFE | @as(u8, self.vram_bank);
+    }
+
+    pub fn writeVbk(self: *Ppu, value: u8) void {
+        self.vram_bank = @truncate(value);
     }
 
     /// Fait avancer le PPU de `dots` cycles d'horloge.
@@ -733,6 +755,31 @@ fn testPpu(lcdc: u8) Ppu {
 }
 
 const expectEqualSlices = std.testing.expectEqualSlices;
+
+test "VBK : deux banques de VRAM, lues 0xFE | banque" {
+    var ppu: Ppu = .{};
+    try std.testing.expectEqual(@as(u8, 0xFE), ppu.readVbk());
+    try std.testing.expectEqual(@as(usize, 0x0000), ppu.vramIndex(0x8000));
+    try std.testing.expectEqual(@as(usize, 0x1FFF), ppu.vramIndex(0x9FFF));
+
+    ppu.writeVbk(0xFF); // seul le bit 0 compte
+    try std.testing.expectEqual(@as(u8, 0xFF), ppu.readVbk());
+    try std.testing.expectEqual(@as(usize, 0x2000), ppu.vramIndex(0x8000));
+    try std.testing.expectEqual(@as(usize, 0x3FFF), ppu.vramIndex(0x9FFF));
+
+    ppu.writeVbk(0x02);
+    try std.testing.expectEqual(@as(u8, 0xFE), ppu.readVbk());
+}
+
+test "fond : la banque 1 n'est pas dessinée, même choisie par VBK" {
+    var ppu = testPpu(0x91);
+    writeTestTile(&ppu, 0x0010);
+    ppu.vram[vram_size + 0x1800] = 1; // tilemap de la banque 1
+    ppu.writeVbk(1);
+    ppu.renderLine();
+    // La tilemap de la banque 0 dit tuile 0, vide.
+    try expectEqualSlices(u2, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, ppu.framebuffer[0][0..8]);
+}
 
 test "fond : tuile 1 en 0x8010, tilemap 0x9800" {
     var ppu = testPpu(0x91);
